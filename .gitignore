@@ -1,0 +1,19 @@
+# Python & Virtual Environments
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Streamlit Local Secrets & Cache
+.streamlit/secrets.toml
+
+# Logs & Temporary Files
+*.log
+*.tmp
+scratch/
+
+# OS-generated files
+.DS_Store
+Thumbs.db

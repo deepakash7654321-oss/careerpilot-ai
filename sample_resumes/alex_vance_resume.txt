@@ -1,0 +1,27 @@
+Alex Vance
+San Francisco, CA | (555) 349-8201 | alex.vance.dev@gmail.com
+LinkedIn: https://linkedin.com/in/alex-vance-ai | Portfolio: https://alexvance.io
+
+PROFESSIONAL SUMMARY
+Senior Full-Stack AI Engineer with 6.5 years of industry experience building high-scale cloud platforms, distributed microservices, and autonomous LLM agent systems. Deep expertise across TypeScript, React, Next.js, Python, FastAPI, and modern vector databases.
+
+CORE TECHNICAL SKILLS
+- Programming Languages: Python, TypeScript, JavaScript, SQL, HTML5/CSS3
+- Frontend: React 18, Next.js, TailwindCSS, Redux Toolkit, WebSockets
+- Backend & APIs: FastAPI, Node.js, Express, PostgreSQL, Redis, GraphQL
+- Cloud & Infrastructure: AWS (ECS, Lambda, S3, RDS), Docker, Kubernetes, CI/CD, Git
+- AI & LLM Systems: Groq API, LangChain, LlamaIndex, OpenAI, Pinecone, Vector Embeddings, RAG Architectures
+
+EXPERIENCE
+Senior AI & Full-Stack Engineer | Nexus Technologies (2022 - Present)
+- Architected enterprise generative AI co-pilot using FastAPI, Groq LLM pipelines, and React, boosting user productivity by 42%.
+- Built vector search infrastructure indexing 10M+ documents in Pinecone with hybrid BM25 and semantic search.
+- Led sprint planning and code reviews for a 6-engineer pod; maintained 99.98% platform uptime.
+
+Full-Stack Software Engineer | CloudScale Inc. (2019 - 2022)
+- Built customer-facing dashboard in Next.js/React handling 800k monthly active users.
+- Migrated legacy monolithic services to containerized Docker microservices on AWS ECS, reducing operational cloud costs by 38%.
+- Designed and documented RESTful APIs with OpenAPI specs and automated end-to-end testing.
+
+EDUCATION
+B.S. in Computer Science | University of California, Berkeley (2018)

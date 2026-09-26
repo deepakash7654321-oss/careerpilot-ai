@@ -1,0 +1,703 @@
+"""
+CareerPilot AI – Autonomous Job Matcher & Resume Intelligence Agent
+Main Streamlit Application.
+"""
+import streamlit as st
+import json
+import pandas as pd
+from collections import Counter
+
+from config import (
+    APP_TITLE, APP_SUBTITLE, APP_VERSION,
+    GROQ_MODELS, DEFAULT_MODEL, SAMPLE_PROFILES,
+    init_session_state
+)
+from services.resume_parser import parse_resume_file
+from services.groq_agent import (
+    validate_groq_key,
+    extract_resume_intelligence,
+    match_resume_to_job,
+    generate_custom_pitch
+)
+from services.job_fetcher import discover_jobs
+from utils.ui_components import (
+    inject_custom_css,
+    render_hero_banner,
+    render_persona_badge,
+    render_match_score_badge,
+    render_skill_pills,
+    create_score_gauge,
+    create_radar_chart,
+    create_missing_skills_chart
+)
+
+
+def main():
+    st.set_page_config(
+        page_title="CareerPilot AI | Autonomous Job Matcher & Resume Intelligence",
+        page_icon="🚀",
+        layout="wide",
+        initial_sidebar_state="expanded"
+    )
+
+    # Initialize session state variables
+    init_session_state()
+
+    # Inject high-end commercial SaaS styles
+    inject_custom_css()
+
+    # Render Hero Banner
+    render_hero_banner()
+
+    # ---------------------------------------------------------
+    # SIDEBAR: BYOK Security, Model Config, Resume Ingestion
+    # ---------------------------------------------------------
+    with st.sidebar:
+        st.markdown("### 🔑 BYOK Cloud Intelligence")
+        
+        # Groq API Key Input
+        groq_key_input = st.text_input(
+            "Groq API Key",
+            value=st.session_state.groq_api_key,
+            type="password",
+            placeholder="gsk_...",
+            help="Securely stored only in your browser session. Never written to disk."
+        )
+        
+        if groq_key_input != st.session_state.groq_api_key:
+            st.session_state.groq_api_key = groq_key_input
+            st.session_state.groq_key_valid = False
+
+        st.markdown(
+            """<div style="font-size: 0.78rem; margin-top: -8px; margin-bottom: 8px;">
+            <a href="https://console.groq.com/keys" target="_blank" style="color: #818CF8; text-decoration: none;">
+            &rarr; Get free Groq API key at console.groq.com
+            </a>
+            </div>""",
+            unsafe_allow_html=True
+        )
+
+        col_val1, col_val2 = st.columns([1, 1])
+        with col_val1:
+            if st.button("⚡ Test Key", use_container_width=True):
+                if not st.session_state.groq_api_key:
+                    st.error("Please enter a Groq API key first.")
+                else:
+                    with st.spinner("Connecting to Groq Cloud..."):
+                        valid, msg, models = validate_groq_key(st.session_state.groq_api_key)
+                        st.session_state.groq_key_valid = valid
+                        st.session_state.groq_validation_msg = msg
+                        if valid:
+                            st.success(msg)
+                            if models:
+                                st.session_state.available_models = models
+                                if st.session_state.selected_model not in models:
+                                    st.session_state.selected_model = models[0]
+                                st.rerun()
+                        else:
+                            st.error(msg)
+        
+        with col_val2:
+            if st.session_state.groq_key_valid:
+                st.markdown("<div style='color: #10B981; font-weight: 600; padding-top: 6px; font-size: 0.82rem;'>🟢 Active</div>", unsafe_allow_html=True)
+            elif st.session_state.groq_api_key:
+                st.markdown("<div style='color: #F59E0B; font-weight: 500; padding-top: 6px; font-size: 0.82rem;'>🟡 Unverified</div>", unsafe_allow_html=True)
+
+        # Dynamic Model Selector
+        available_opts = st.session_state.get("available_models", list(GROQ_MODELS.keys()))
+        curr_selected = st.session_state.get("selected_model", DEFAULT_MODEL)
+        default_idx = available_opts.index(curr_selected) if curr_selected in available_opts else 0
+
+        selected_model = st.selectbox(
+            "Groq Reasoning Engine",
+            options=available_opts,
+            index=default_idx,
+            format_func=lambda x: GROQ_MODELS.get(x, {}).get("name", x)
+        )
+        st.session_state.selected_model = selected_model
+        if selected_model in GROQ_MODELS:
+            st.caption(GROQ_MODELS[selected_model]["description"])
+        else:
+            st.caption(f"Account model ID: `{selected_model}`")
+
+        with st.expander("⚙️ Optional RapidAPI (JSearch)", expanded=False):
+            st.caption("Optional. The app includes free Remotive & open feeds out-of-the-box.")
+            st.session_state.rapidapi_key = st.text_input(
+                "RapidAPI Key",
+                value=st.session_state.rapidapi_key,
+                type="password",
+                placeholder="RapidAPI Secret Key"
+            )
+
+        st.divider()
+
+        # ---------------------------------------------------------
+        # RESUME INGESTION AREA
+        # ---------------------------------------------------------
+        st.markdown("### 📄 Resume Ingestion")
+        uploaded_file = st.file_uploader(
+            "Upload Resume (PDF or DOCX)",
+            type=["pdf", "docx", "txt"],
+            help="Parses contact details, skills, experience, and achievements."
+        )
+
+        col_sample_title, col_sample_btn = st.columns([2, 1])
+        with col_sample_title:
+            sample_choice = st.selectbox(
+                "Or Test with Curated Persona",
+                options=["-- Select Sample --"] + list(SAMPLE_PROFILES.keys()),
+                index=0
+            )
+
+        if sample_choice != "-- Select Sample --":
+            if st.button("Load Persona Profile", use_container_width=True):
+                chosen = SAMPLE_PROFILES[sample_choice]
+                st.session_state.candidate_profile = chosen.copy()
+                st.session_state.resume_raw_text = chosen.get("raw_text", "")
+                st.session_state.resume_filename = f"Sample: {sample_choice}"
+                st.session_state.search_query = chosen.get("primary_role", "Software Engineer")
+                st.toast(f"Loaded {sample_choice} profile!", icon="✅")
+                st.rerun()
+
+        if uploaded_file is not None:
+            if uploaded_file.name != st.session_state.resume_filename:
+                with st.spinner("Extracting document text..."):
+                    parse_res = parse_resume_file(uploaded_file)
+                    if parse_res["success"]:
+                        st.session_state.resume_raw_text = parse_res["raw_text"]
+                        st.session_state.resume_filename = parse_res["filename"]
+                        st.success(f"Ingested {parse_res['file_type']} ({parse_res['word_count']} words)")
+                    else:
+                        st.error(parse_res.get("error", "Error reading file."))
+
+        # Extract Intelligence button
+        if st.session_state.resume_raw_text and st.session_state.candidate_profile is None:
+            if st.button("🧠 Extract Intelligence with LLM", type="primary", use_container_width=True):
+                if not st.session_state.groq_api_key:
+                    st.error("Please enter your Groq API Key above to extract intelligence.")
+                else:
+                    with st.spinner(f"Extracting structured persona using {st.session_state.selected_model}..."):
+                        ext_res = extract_resume_intelligence(
+                            st.session_state.groq_api_key,
+                            st.session_state.resume_raw_text,
+                            model=st.session_state.selected_model
+                        )
+                        if ext_res["success"]:
+                            st.session_state.candidate_profile = ext_res["data"]
+                            if ext_res.get("model_used"):
+                                st.session_state.selected_model = ext_res["model_used"]
+                            if ext_res["data"].get("target_titles"):
+                                st.session_state.search_query = ext_res["data"]["target_titles"][0]
+                            st.toast(f"Intelligence Extracted with {ext_res.get('model_used', 'Groq')}!", icon="🚀")
+                            st.rerun()
+                        else:
+                            st.error(ext_res.get("error", "Extraction failed."))
+
+        # Live Persona Badge in Sidebar
+        if st.session_state.candidate_profile:
+            render_persona_badge(st.session_state.candidate_profile)
+            if st.button("🔄 Reset Candidate Profile", use_container_width=True):
+                st.session_state.candidate_profile = None
+                st.session_state.resume_raw_text = ""
+                st.session_state.resume_filename = ""
+                st.session_state.matched_jobs = {}
+                st.rerun()
+
+    # ---------------------------------------------------------
+    # MAIN PANEL TABS
+    # ---------------------------------------------------------
+    tab_profile, tab_jobs, tab_analytics, tab_outreach = st.tabs([
+        "👤 Candidate Profile & Skill Matrix",
+        "🎯 Live Job Feed & Match Radar",
+        "📊 ATS Analytics & Gap Radar",
+        "✉️ 1-Click Outreach Generator"
+    ])
+
+    # =========================================================
+    # TAB 1: CANDIDATE PROFILE & SKILL MATRIX
+    # =========================================================
+    with tab_profile:
+        if not st.session_state.candidate_profile:
+            st.info("👋 **Welcome to CareerPilot AI!** To begin, upload your resume in the sidebar or load one of the instant sample personas.")
+            
+            # Showcase quick card
+            col_sc1, col_sc2 = st.columns(2)
+            with col_sc1:
+                st.markdown("""
+                <div class="glass-card">
+                    <h3 style="color: #60A5FA; margin-top: 0;">🚀 Instant Demo Mode</h3>
+                    <p style="color: #94A3B8; font-size: 0.9rem;">
+                    Don't have a resume file handy? Select <strong>'Senior Full-Stack AI Engineer'</strong> in the sidebar to test full live job discovery, deep match scoring, and personalized pitch generation immediately.
+                    </p>
+                </div>
+                """, unsafe_allow_html=True)
+            with col_sc2:
+                st.markdown("""
+                <div class="glass-card">
+                    <h3 style="color: #34D399; margin-top: 0;">🔒 Security & Privacy First</h3>
+                    <p style="color: #94A3B8; font-size: 0.9rem;">
+                    Your Groq API key and resume details stay securely in your ephemeral browser session state. No database storage, no tracking, and 100% BYOK compliance.
+                    </p>
+                </div>
+                """, unsafe_allow_html=True)
+        else:
+            profile = st.session_state.candidate_profile
+
+            col_p1, col_p2 = st.columns([1.2, 1])
+
+            with col_p1:
+                st.markdown("#### 📋 Core Persona Details")
+                
+                c_name_col, c_exp_col = st.columns([2, 1])
+                with c_name_col:
+                    new_name = st.text_input("Full Name", value=profile.get("full_name", ""))
+                with c_exp_col:
+                    new_exp = st.number_input("Years Experience", value=float(profile.get("total_experience_years", 3.0)), step=0.5)
+
+                c_role_col, c_email_col = st.columns([1.2, 1])
+                with c_role_col:
+                    new_role = st.text_input("Primary Role", value=profile.get("primary_role", "Software Engineer"))
+                with c_email_col:
+                    new_email = st.text_input("Email", value=profile.get("email", ""))
+
+                c_link_col, c_port_col = st.columns(2)
+                with c_link_col:
+                    new_linkedin = st.text_input("LinkedIn Profile", value=profile.get("linkedin_url", ""))
+                with c_port_col:
+                    new_portfolio = st.text_input("Portfolio / GitHub", value=profile.get("portfolio_url", ""))
+
+                new_summary = st.text_area("Executive Summary", value=profile.get("summary", ""), height=100)
+
+                # Target Job Titles
+                st.markdown("##### 🎯 Target Titles")
+                current_targets = profile.get("target_titles", [])
+                target_str = st.text_input("Target Titles (comma-separated)", value=", ".join(current_targets))
+
+            with col_p2:
+                st.markdown("#### 🛠️ Technical Skill Matrix")
+                current_skills = profile.get("technical_skills", [])
+                
+                # Render visual skill pills
+                st.markdown(render_skill_pills(current_skills, "matched"), unsafe_allow_html=True)
+                
+                st.markdown("<div style='height: 12px;'></div>", unsafe_allow_html=True)
+                skills_str = st.text_area(
+                    "Edit Technical Skills (comma-separated)",
+                    value=", ".join(current_skills),
+                    height=130,
+                    help="Add or remove skills to calibrate matchmaking"
+                )
+
+                st.markdown("##### 💡 Domain Expertise & Soft Skills")
+                domain_str = st.text_input("Domain Expertise", value=", ".join(profile.get("domain_expertise", [])))
+                soft_str = st.text_input("Soft Skills", value=", ".join(profile.get("soft_skills", [])))
+
+                if st.button("💾 Save Profile Changes", type="primary", use_container_width=True):
+                    profile["full_name"] = new_name
+                    profile["total_experience_years"] = new_exp
+                    profile["primary_role"] = new_role
+                    profile["email"] = new_email
+                    profile["linkedin_url"] = new_linkedin
+                    profile["portfolio_url"] = new_portfolio
+                    profile["summary"] = new_summary
+                    profile["target_titles"] = [t.strip() for t in target_str.split(",") if t.strip()]
+                    profile["technical_skills"] = [s.strip() for s in skills_str.split(",") if s.strip()]
+                    profile["domain_expertise"] = [d.strip() for d in domain_str.split(",") if d.strip()]
+                    profile["soft_skills"] = [s.strip() for s in soft_str.split(",") if s.strip()]
+                    st.session_state.candidate_profile = profile
+                    st.toast("Profile successfully updated!", icon="✨")
+                    st.rerun()
+
+            # Achievements Section
+            with st.expander("🏆 Notable Achievements & Education", expanded=False):
+                achievements = profile.get("notable_achievements", [])
+                for i, ach in enumerate(achievements):
+                    st.markdown(f"- {ach}")
+                education = profile.get("education", [])
+                if education:
+                    st.markdown("**Education:**")
+                    for edu in education:
+                        st.markdown(f"- {edu}")
+
+    # =========================================================
+    # TAB 2: LIVE JOB FEED & MATCH RADAR
+    # =========================================================
+    with tab_jobs:
+        st.markdown("### 🔍 Live Job Discovery & Radar")
+        
+        # Search Filters Header
+        with st.container():
+            fcol1, fcol2, fcol3, fcol4, fcol5 = st.columns([1.6, 1.3, 1.2, 1.0, 0.9])
+            
+            default_query = "Full Stack Engineer"
+            if st.session_state.candidate_profile and st.session_state.candidate_profile.get("primary_role"):
+                default_query = st.session_state.candidate_profile["primary_role"]
+
+            with fcol1:
+                search_query = st.text_input("🎯 Role / Skills", value=st.session_state.search_query or default_query)
+                st.session_state.search_query = search_query
+            with fcol2:
+                search_loc = st.text_input("🌍 Global Location", value=st.session_state.search_location)
+                st.session_state.search_location = search_loc
+            with fcol3:
+                date_options = ["🔥 Last 24 Hours", "Last 3 Days", "Last 7 Days", "Anytime"]
+                current_date = st.session_state.get("search_date_posted", "Last 24 Hours")
+                date_idx = 0
+                for idx, opt in enumerate(date_options):
+                    if current_date in opt or opt in current_date:
+                        date_idx = idx
+                        break
+                search_date = st.selectbox("⏱️ Date Posted", date_options, index=date_idx)
+                st.session_state.search_date_posted = search_date
+            with fcol4:
+                search_exp = st.selectbox("Experience", ["Any", "Senior", "Mid-Level", "Lead / Staff", "Entry"], index=0)
+                st.session_state.search_experience_level = search_exp
+            with fcol5:
+                st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
+                search_remote = st.checkbox("Remote Only", value=st.session_state.search_remote_only)
+                st.session_state.search_remote_only = search_remote
+
+        # Source & Search Actions Row
+        scol1, scol2, scol3 = st.columns([1.6, 1.8, 1.2])
+        with scol1:
+            source_options = ["All Online Global Feeds (Jobicy + Remotive + Board)", "Public Feeds Only"]
+            if st.session_state.rapidapi_key:
+                source_options.append("RapidAPI (JSearch)")
+            search_source = st.selectbox("Feed Aggregator Engine", source_options, index=0)
+
+        with scol2:
+            st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
+            if st.button("🚀 Fetch Online Jobs (Worldwide 24h)", type="primary", use_container_width=True):
+                with st.spinner(f"Aggregating live jobs from Jobicy, Remotive & global feeds posted in {search_date}..."):
+                    discovered = discover_jobs(
+                        search_query=search_query,
+                        location=search_loc,
+                        remote_only=search_remote,
+                        experience_level=search_exp,
+                        date_posted_filter=search_date,
+                        source_preference=search_source,
+                        rapidapi_key=st.session_state.rapidapi_key,
+                        limit=35
+                    )
+                    st.session_state.jobs_list = discovered
+                    st.toast(f"Fetched {len(discovered)} global postings from {search_date}!", icon="🎯")
+                    st.rerun()
+
+        with scol3:
+            st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
+            if st.session_state.jobs_list and st.session_state.candidate_profile:
+                if st.button("⚡ Run AI Matchmaking", use_container_width=True):
+                    if not st.session_state.groq_api_key:
+                        st.error("Please provide your Groq API key in the sidebar.")
+                    else:
+                        progress_bar = st.progress(0, text="Initializing Groq matchmaking agent...")
+                        total_jobs = len(st.session_state.jobs_list)
+                        
+                        for idx, job in enumerate(st.session_state.jobs_list):
+                            job_id = job["id"]
+                            progress_pct = int((idx + 1) / total_jobs * 100)
+                            progress_bar.progress(
+                                progress_pct,
+                                text=f"Scoring role {idx + 1}/{total_jobs}: {job['title']} at {job['company']}..."
+                            )
+                            
+                            match_res = match_resume_to_job(
+                                api_key=st.session_state.groq_api_key,
+                                candidate_profile=st.session_state.candidate_profile,
+                                job_details=job,
+                                model=st.session_state.selected_model
+                            )
+                            st.session_state.matched_jobs[job_id] = match_res.get("data", {})
+                            
+                        progress_bar.empty()
+                        st.toast("Matchmaking & Gap Analysis Complete!", icon="🎉")
+        # Score Filter Bar
+        if st.session_state.matched_jobs:
+            sf_col1, sf_col2 = st.columns([1.5, 3])
+            with sf_col1:
+                score_filter = st.selectbox("🎯 Filter by AI Match", ["All Postings", "High Matches (>=75%)", "Moderate Matches (>=50%)"], index=0)
+        else:
+            score_filter = "All Postings"
+
+        st.markdown("<div style='height: 10px;'></div>", unsafe_allow_html=True)
+
+        # Check if jobs exist
+        if not st.session_state.jobs_list:
+            st.info("💡 Click **'🚀 Discover Live Jobs'** above to search live opportunities matching your profile.")
+        else:
+            # Sort jobs: if matched, sort descending by score
+            display_jobs = list(st.session_state.jobs_list)
+            if st.session_state.matched_jobs:
+                display_jobs.sort(
+                    key=lambda j: st.session_state.matched_jobs.get(j["id"], {}).get("match_score", 0),
+                    reverse=True
+                )
+
+            # Apply score filter
+            if score_filter == "High Matches (>=75%)":
+                display_jobs = [j for j in display_jobs if st.session_state.matched_jobs.get(j["id"], {}).get("match_score", 0) >= 75]
+            elif score_filter == "Moderate Matches (>=50%)":
+                display_jobs = [j for j in display_jobs if st.session_state.matched_jobs.get(j["id"], {}).get("match_score", 0) >= 50]
+
+            st.markdown(f"**Showing {len(display_jobs)} opportunities**")
+
+            # Render Job Cards
+            for job in display_jobs:
+                job_id = job["id"]
+                match_data = st.session_state.matched_jobs.get(job_id)
+
+                with st.container():
+                    st.markdown('<div class="glass-card">', unsafe_allow_html=True)
+                    
+                    # Top Row: Title, Company, Match Score Badge
+                    card_c1, card_c2 = st.columns([3, 1.2])
+                    with card_c1:
+                        st.markdown(f'<div class="job-title">{job["title"]}</div>', unsafe_allow_html=True)
+                        st.markdown(
+                            f'<div class="job-company">🏢 {job["company"]} &nbsp;&bull;&nbsp; 🌍 {job["location"]} &nbsp;&bull;&nbsp; 💼 {job["job_type"]}</div>',
+                            unsafe_allow_html=True
+                        )
+                    with card_c2:
+                        if match_data:
+                            score = match_data.get("match_score", 0)
+                            st.markdown(render_match_score_badge(score), unsafe_allow_html=True)
+                        else:
+                            st.markdown('<span class="badge-pill badge-primary">Unanalyzed</span>', unsafe_allow_html=True)
+
+                    # Tags, Recency & Salary
+                    tag_html = ""
+                    # 24h Recency Badge
+                    p_date = job.get("posted_date", "Recently")
+                    h_ago = job.get("hours_ago", 24.0)
+                    if h_ago <= 24.0:
+                        tag_html += f'<span class="badge-pill badge-warning" style="margin-right: 6px;">🔥 {p_date} (Last 24h)</span>'
+                    else:
+                        tag_html += f'<span class="badge-pill badge-primary" style="margin-right: 6px;">⏱️ {p_date}</span>'
+
+                    # Search Relevancy
+                    if job.get("relevance_score"):
+                        tag_html += f'<span class="badge-pill badge-cyan" style="margin-right: 6px;">🎯 {job["relevance_score"]}% Query Match</span>'
+
+                    if job.get("salary") and "Disclosed" not in job["salary"]:
+                        tag_html += f'<span class="badge-pill badge-success" style="margin-right: 6px;">💰 {job["salary"]}</span>'
+                    if job.get("is_remote"):
+                        tag_html += '<span class="badge-pill badge-cyan" style="margin-right: 6px;">🌐 Worldwide Remote</span>'
+                    tag_html += f'<span class="badge-pill badge-primary" style="margin-right: 6px;">📈 {job.get("experience_level", "Mid-Level")}</span>'
+                    tag_html += f'<span style="font-size: 0.75rem; color: #64748B;">Source: {job.get("source", "Web Feed")}</span>'
+                    
+                    st.markdown(f"<div style='margin-top: 8px; margin-bottom: 12px;'>{tag_html}</div>", unsafe_allow_html=True)
+
+                    # Snippet
+                    st.markdown(f"<p style='color: #CBD5E1; font-size: 0.88rem; line-height: 1.5;'>{job['description_snippet']}</p>", unsafe_allow_html=True)
+
+                    # Match details if available
+                    if match_data:
+                        mcol1, mcol2 = st.columns(2)
+                        with mcol1:
+                            st.markdown("<strong style='color: #34D399; font-size: 0.85rem;'>✅ Why You're a Fit:</strong>", unsafe_allow_html=True)
+                            reasons = match_data.get("fit_reasons", [])
+                            for r in reasons:
+                                st.markdown(f"<div style='color: #94A3B8; font-size: 0.82rem; margin-bottom: 2px;'>&bull; {r}</div>", unsafe_allow_html=True)
+                                
+                            matched_skills = match_data.get("matched_skills", [])
+                            if matched_skills:
+                                st.markdown("<div style='margin-top: 6px; font-size: 0.78rem; color: #6EE7B7;'><strong>Matched Skills:</strong></div>", unsafe_allow_html=True)
+                                st.markdown(render_skill_pills(matched_skills, "matched"), unsafe_allow_html=True)
+
+                        with mcol2:
+                            st.markdown("<strong style='color: #F87171; font-size: 0.85rem;'>⚠️ Missing Qualifications & Skill Gaps:</strong>", unsafe_allow_html=True)
+                            gaps = match_data.get("skill_gaps", [])
+                            if gaps:
+                                for g in gaps:
+                                    st.markdown(f"<div style='color: #94A3B8; font-size: 0.82rem; margin-bottom: 2px;'>&bull; {g}</div>", unsafe_allow_html=True)
+                            else:
+                                st.markdown("<div style='color: #64748B; font-size: 0.82rem;'>No major gaps detected.</div>", unsafe_allow_html=True)
+
+                            ats_kw = match_data.get("ats_keywords", [])
+                            if ats_kw:
+                                st.markdown("<div style='margin-top: 6px; font-size: 0.78rem; color: #C4B5FD;'><strong>Recommended ATS Keywords:</strong></div>", unsafe_allow_html=True)
+                                st.markdown(render_skill_pills(ats_kw, "ats"), unsafe_allow_html=True)
+
+                    # Action buttons in bottom row
+                    bcol1, bcol2, bcol3 = st.columns([1.5, 1.5, 1.2])
+                    with bcol1:
+                        if job.get("apply_url"):
+                            st.link_button("🔗 View & Apply to Role", job["apply_url"], use_container_width=True)
+                    with bcol2:
+                        with st.popover("✉️ View Tailored Pitch", use_container_width=True):
+                            if match_data and match_data.get("tailored_outreach_pitch"):
+                                pitch = match_data["tailored_outreach_pitch"]
+                                st.markdown("##### 🚀 1-Click Hiring Manager Pitch")
+                                st.text_area("Copy Message:", value=pitch, height=140)
+                                st.caption("Tailored specifically for this opening using your resume highlights.")
+                            else:
+                                st.info("Run AI Matchmaking first to generate a customized outreach pitch.")
+                    with bcol3:
+                        with st.popover("📄 Full Job Spec", use_container_width=True):
+                            st.markdown(f"### {job['title']} at {job['company']}")
+                            st.markdown(job.get("description", "No extended description provided."))
+
+                    st.markdown('</div>', unsafe_allow_html=True)
+                    st.markdown("<div style='height: 10px;'></div>", unsafe_allow_html=True)
+
+    # =========================================================
+    # TAB 3: ATS ANALYTICS & GAP RADAR
+    # =========================================================
+    with tab_analytics:
+        st.markdown("### 📊 Market Alignment & ATS Optimization Intelligence")
+        
+        if not st.session_state.matched_jobs:
+            st.info("💡 Run **'AI Matchmaking & Gap Analysis'** in Tab 2 to unlock interactive market radar and ATS keyword optimization analytics.")
+        else:
+            scores = [m.get("match_score", 0) for m in st.session_state.matched_jobs.values()]
+            avg_score = round(sum(scores) / len(scores), 1) if scores else 0
+            high_count = sum(1 for s in scores if s >= 75)
+            mod_count = sum(1 for s in scores if 50 <= s < 75)
+
+            # Metrics Row
+            mcol1, mcol2, mcol3, mcol4 = st.columns(4)
+            with mcol1:
+                st.markdown(f"""
+                <div class="metric-card">
+                    <div class="metric-value" style="color: #818CF8;">{len(st.session_state.matched_jobs)}</div>
+                    <div class="metric-label">Analyzed Roles</div>
+                </div>
+                """, unsafe_allow_html=True)
+            with mcol2:
+                st.markdown(f"""
+                <div class="metric-card">
+                    <div class="metric-value" style="color: #38BDF8;">{avg_score}%</div>
+                    <div class="metric-label">Average Match Score</div>
+                </div>
+                """, unsafe_allow_html=True)
+            with mcol3:
+                st.markdown(f"""
+                <div class="metric-card">
+                    <div class="metric-value" style="color: #34D399;">{high_count}</div>
+                    <div class="metric-label">High Matches (&ge;75%)</div>
+                </div>
+                """, unsafe_allow_html=True)
+            with mcol4:
+                st.markdown(f"""
+                <div class="metric-card">
+                    <div class="metric-value" style="color: #FBBF24;">{mod_count}</div>
+                    <div class="metric-label">Moderate Alignment</div>
+                </div>
+                """, unsafe_allow_html=True)
+
+            st.markdown("<div style='height: 18px;'></div>", unsafe_allow_html=True)
+
+            # Visualizations Row: Radar Chart + Skill Gap Frequency
+            rcol1, rcol2 = st.columns([1.1, 1])
+
+            # Gather job tags and candidate skills
+            cand_skills = st.session_state.candidate_profile.get("technical_skills", []) if st.session_state.candidate_profile else []
+            all_tags = []
+            for j in st.session_state.jobs_list:
+                all_tags.extend(j.get("tags", []))
+            tag_counts = dict(Counter(all_tags))
+
+            with rcol1:
+                st.markdown("#### 📡 ATS Market Alignment Radar")
+                radar_fig = create_radar_chart(cand_skills, tag_counts)
+                st.plotly_chart(radar_fig, use_container_width=True)
+
+            with rcol2:
+                st.markdown("#### 🚨 Missing Skill Frequency")
+                # Gather all skill gaps across matched jobs
+                all_gaps = []
+                for m in st.session_state.matched_jobs.values():
+                    all_gaps.extend(m.get("skill_gaps", []))
+                gap_counts = dict(Counter(all_gaps))
+                
+                gap_fig = create_missing_skills_chart(gap_counts)
+                if gap_fig:
+                    st.plotly_chart(gap_fig, use_container_width=True)
+                else:
+                    st.markdown("<div style='color: #64748B;'>No significant gaps accumulated.</div>", unsafe_allow_html=True)
+
+            # Actionable ATS Keyword Checklist
+            st.divider()
+            st.markdown("#### 🎯 Critical ATS Keywords to Weave Into Your Resume")
+            all_ats_keywords = []
+            for m in st.session_state.matched_jobs.values():
+                all_ats_keywords.extend(m.get("ats_keywords", []))
+            
+            top_ats = [k for k, _ in Counter(all_ats_keywords).most_common(12)]
+            if top_ats:
+                st.markdown(render_skill_pills(top_ats, "ats"), unsafe_allow_html=True)
+                st.caption("These keywords appeared most frequently across scanned job descriptions. Adding them to your experience bullet points can dramatically boost ATS parsing pass-rates.")
+
+    # =========================================================
+    # TAB 4: OUTREACH GENERATOR
+    # =========================================================
+    with tab_outreach:
+        st.markdown("### ✉️ 1-Click Executive Outreach Hub")
+        st.caption("Generate hyper-personalized, human-sounding connection messages and cold emails tailored to hiring managers.")
+
+        if not st.session_state.jobs_list:
+            st.info("💡 Discover jobs in Tab 2 to select a target company and hiring manager.")
+        else:
+            job_titles = [f"{j['title']} @ {j['company']}" for j in st.session_state.jobs_list]
+            selected_job_idx = st.selectbox(
+                "Select Target Job Opportunity",
+                options=range(len(job_titles)),
+                format_func=lambda i: job_titles[i]
+            )
+            target_job = st.session_state.jobs_list[selected_job_idx]
+
+            ocol1, ocol2 = st.columns(2)
+            with ocol1:
+                channel = st.selectbox(
+                    "Outreach Channel",
+                    ["LinkedIn Direct Message", "Cold Email to Hiring Manager", "Short Cover Letter Snippet"],
+                    index=0
+                )
+            with ocol2:
+                tone = st.selectbox(
+                    "Tone of Voice",
+                    [
+                        "Professional & Value-Driven",
+                        "Direct, Concise & Impactful",
+                        "Consultative & Technical",
+                        "Warm & Conversational"
+                    ],
+                    index=0
+                )
+
+            if st.button("🚀 Generate Tailored Pitch", type="primary"):
+                if not st.session_state.groq_api_key:
+                    st.error("Please enter your Groq API key in the sidebar.")
+                elif not st.session_state.candidate_profile:
+                    st.error("Please upload or load a candidate profile first.")
+                else:
+                    with st.spinner("Crafting tailored message with Groq..."):
+                        pitch_text = generate_custom_pitch(
+                            api_key=st.session_state.groq_api_key,
+                            candidate_profile=st.session_state.candidate_profile,
+                            job_details=target_job,
+                            tone=tone,
+                            channel=channel,
+                            model=st.session_state.selected_model
+                        )
+                        st.session_state["active_pitch"] = pitch_text
+                        st.toast("Pitch Generated!", icon="✍️")
+
+            if "active_pitch" in st.session_state and st.session_state["active_pitch"]:
+                st.markdown("<div style='height: 12px;'></div>", unsafe_allow_html=True)
+                st.markdown("#### 📝 Generated Outreach Message")
+                pitch_box = st.text_area("Copy or Edit Message:", value=st.session_state["active_pitch"], height=200)
+                
+                p_dl_col1, p_dl_col2 = st.columns([1, 3])
+                with p_dl_col1:
+                    st.download_button(
+                        label="📥 Download Pitch (.txt)",
+                        data=pitch_box,
+                        file_name=f"pitch_{target_job['company'].lower().replace(' ', '_')}.txt",
+                        mime="text/plain",
+                        use_container_width=True
+                    )
+
+
+if __name__ == "__main__":
+    main()
