@@ -129,6 +129,14 @@ def main():
         except Exception:
             pass
 
+    if not st.session_state.rapidapi_key:
+        try:
+            secret_rapid = st.secrets.get("RAPIDAPI_KEY", "")
+            if secret_rapid:
+                st.session_state.rapidapi_key = secret_rapid
+        except Exception:
+            pass
+
     # Inject high-end commercial SaaS styles
     inject_custom_css()
 
