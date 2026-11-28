@@ -125,7 +125,7 @@ def fetch_from_jobicy(search_query: str = "", limit: int = 50) -> List[Dict[str,
     Zero API key required. Delivers real-time 24-hour worldwide postings.
     """
     url = "https://jobicy.com/api/v2/remote-jobs"
-    params = {"count": "50", "geo": "any"}
+    params = {"count": str(min(50, max(10, limit)))}
     
     headers = {
         "User-Agent": "CareerPilot-AI-Agent/2.0 (JobMatcher Global Bot)"
@@ -198,20 +198,26 @@ def fetch_from_remotive(search_query: str = "", limit: int = 40) -> List[Dict[st
     Zero API key required.
     """
     url = "https://remotive.com/api/remote-jobs"
-    params = {}
-    if search_query:
-        params["search"] = search_query
-        
     headers = {
         "User-Agent": "CareerPilot-AI-Agent/2.0 (JobMatcher Bot)"
     }
-    
+
+    raw_jobs = []
     try:
+        # Remotive's ?search= parameter is strict on multi-word titles; only pass short queries,
+        # and fall back to the unfiltered feed if too few results come back.
+        query_words = [w for w in (search_query or "").strip().split() if len(w) > 2]
+        params = {"search": " ".join(query_words[:2])} if 1 <= len(query_words) <= 2 else {}
         response = requests.get(url, params=params, headers=headers, timeout=8)
         if response.status_code == 200:
-            data = response.json()
-            raw_jobs = data.get("jobs", [])
-            
+            raw_jobs = response.json().get("jobs", [])
+
+        if len(raw_jobs) < 5 and params:
+            fallback_resp = requests.get(url, headers=headers, timeout=8)
+            if fallback_resp.status_code == 200:
+                raw_jobs = fallback_resp.json().get("jobs", [])
+
+        if raw_jobs:
             standardized = []
             for item in raw_jobs[:limit]:
                 clean_desc = strip_html(item.get("description", ""))
@@ -469,32 +475,56 @@ def get_curated_fallback_jobs() -> List[Dict[str, Any]]:
     ]
 
 
-def calculate_relevance_score(job: Dict[str, Any], query_tokens: List[str]) -> int:
+def calculate_relevance_score(
+    job: Dict[str, Any],
+    query_tokens: List[str],
+    candidate_skills: Optional[List[str]] = None,
+    target_titles: Optional[List[str]] = None
+) -> int:
     """
-    Compute a query relevance score (0 - 100) based on title, tags, and description match.
+    Compute a relevance score (0 - 100) based on query, resume skills, and target titles.
     """
-    if not query_tokens:
-        return 50  # Baseline if no specific query
-
     title_lower = job.get("title", "").lower()
     tags_lower = " ".join(job.get("tags", [])).lower()
-    desc_lower = job.get("description", "")[:800].lower()
+    desc_lower = job.get("description", "")[:1200].lower()
+    combined_lower = f"{title_lower} {tags_lower} {desc_lower}"
 
     score = 0
-    full_query = " ".join(query_tokens)
 
-    # Exact phrase in title
-    if full_query in title_lower:
-        score += 60
+    if query_tokens:
+        full_query = " ".join(query_tokens)
+        if full_query in title_lower:
+            score += 45
+        for token in query_tokens:
+            if token in title_lower:
+                score += 20
+            elif token in tags_lower:
+                score += 12
+            elif token in desc_lower:
+                score += 6
+    else:
+        score += 25
 
-    # Token matches in title
-    for token in query_tokens:
-        if token in title_lower:
-            score += 25
-        elif token in tags_lower:
-            score += 15
-        elif token in desc_lower:
-            score += 8
+    if target_titles:
+        for t_title in target_titles[:4]:
+            t_low = t_title.strip().lower()
+            if not t_low:
+                continue
+            if t_low in title_lower:
+                score += 25
+                break
+            t_tokens = [w for w in re.sub(r"[^\w\s]", " ", t_low).split() if len(w) > 2]
+            if t_tokens and any(w in title_lower for w in t_tokens):
+                score += 12
+                break
+
+    if candidate_skills:
+        skill_hits = 0
+        for skill in candidate_skills[:20]:
+            s_low = skill.strip().lower()
+            if len(s_low) >= 2 and s_low in combined_lower:
+                skill_hits += 1
+        score += min(40, skill_hits * 7)
 
     return min(100, score)
 
@@ -507,11 +537,13 @@ def discover_jobs(
     date_posted_filter: str = "Last 24 Hours",
     source_preference: str = "All Available Sources",
     rapidapi_key: Optional[str] = None,
-    limit: int = 35
+    limit: int = 35,
+    candidate_skills: Optional[List[str]] = None,
+    target_titles: Optional[List[str]] = None
 ) -> List[Dict[str, Any]]:
     """
     Aggregates active jobs globally across all online sources with
-    real-time 24-hour recency and query relevance ranking.
+    real-time recency and resume-aware relevance ranking.
     """
     raw_results: List[Dict[str, Any]] = []
     
@@ -532,8 +564,9 @@ def discover_jobs(
         jsearch_jobs = fetch_from_jsearch(rapidapi_key, query=search_query, location=location)
         raw_results.extend(jsearch_jobs)
 
-    # 5. Always include fresh curated tech jobs from top global employers
-    raw_results.extend(get_curated_fallback_jobs())
+    # 5. Only use curated fallback jobs if live feeds returned fewer than 3 jobs
+    if len(raw_results) < 3:
+        raw_results.extend(get_curated_fallback_jobs())
 
     # Deduplicate by normalized Title + Company
     seen = set()
@@ -548,9 +581,14 @@ def discover_jobs(
     query_clean = re.sub(r"[^\w\s]", " ", search_query.lower())
     query_tokens = [w for w in query_clean.split() if len(w) > 2 and w not in ["the", "and", "for", "with"]]
 
-    # Score relevance for all jobs
+    # Score relevance for all jobs (using query + resume skills/titles)
     for job in deduped:
-        job["relevance_score"] = calculate_relevance_score(job, query_tokens)
+        job["relevance_score"] = calculate_relevance_score(
+            job,
+            query_tokens,
+            candidate_skills=candidate_skills,
+            target_titles=target_titles
+        )
 
     # Apply Granular Filters
     filtered = []
@@ -591,8 +629,8 @@ def discover_jobs(
 
         filtered.append(job)
 
-    # If date filter was too strict and returned fewer than 5 jobs, gracefully expand
-    if len(filtered) < 5:
+    # If date filter was too strict and returned fewer than 8 jobs, gracefully expand to freshest live matches
+    if len(filtered) < 8:
         filtered = deduped
 
     # Sort results:

@@ -32,6 +32,31 @@ from utils.ui_components import (
 )
 
 
+def sync_live_jobs_for_profile(profile: dict) -> int:
+    """Fetch and rank live internet jobs tailored to the candidate's resume profile."""
+    role_query = (
+        (profile.get("target_titles") or [None])[0]
+        or profile.get("primary_role")
+        or st.session_state.get("search_query")
+        or "Software Engineer"
+    )
+    st.session_state.search_query = role_query
+    discovered = discover_jobs(
+        search_query=role_query,
+        location=st.session_state.get("search_location", "Worldwide / Anywhere"),
+        remote_only=st.session_state.get("search_remote_only", True),
+        experience_level=st.session_state.get("search_experience_level", "Any"),
+        date_posted_filter=st.session_state.get("search_date_posted", "Last 24 Hours"),
+        rapidapi_key=st.session_state.get("rapidapi_key", ""),
+        limit=35,
+        candidate_skills=profile.get("technical_skills", []),
+        target_titles=profile.get("target_titles", []),
+    )
+    st.session_state.jobs_list = discovered
+    st.session_state.matched_jobs = {}
+    return len(discovered)
+
+
 def main():
     st.set_page_config(
         page_title="CareerPilot AI | Autonomous Job Matcher & Resume Intelligence",
@@ -155,8 +180,9 @@ def main():
                 st.session_state.candidate_profile = chosen.copy()
                 st.session_state.resume_raw_text = chosen.get("raw_text", "")
                 st.session_state.resume_filename = f"Sample: {sample_choice}"
-                st.session_state.search_query = chosen.get("primary_role", "Software Engineer")
-                st.toast(f"Loaded {sample_choice} profile!", icon="✅")
+                with st.spinner("Syncing live jobs tailored to this profile..."):
+                    job_count = sync_live_jobs_for_profile(st.session_state.candidate_profile)
+                st.toast(f"Loaded {sample_choice} & synced {job_count} live jobs!", icon="✅")
                 st.rerun()
 
         if uploaded_file is not None:
@@ -186,9 +212,11 @@ def main():
                             st.session_state.candidate_profile = ext_res["data"]
                             if ext_res.get("model_used"):
                                 st.session_state.selected_model = ext_res["model_used"]
-                            if ext_res["data"].get("target_titles"):
-                                st.session_state.search_query = ext_res["data"]["target_titles"][0]
-                            st.toast(f"Intelligence Extracted with {ext_res.get('model_used', 'Groq')}!", icon="🚀")
+                            job_count = sync_live_jobs_for_profile(st.session_state.candidate_profile)
+                            st.toast(
+                                f"Intelligence Extracted & {job_count} live jobs matched to your resume!",
+                                icon="🚀"
+                            )
                             st.rerun()
                         else:
                             st.error(ext_res.get("error", "Extraction failed."))
@@ -200,6 +228,7 @@ def main():
                 st.session_state.candidate_profile = None
                 st.session_state.resume_raw_text = ""
                 st.session_state.resume_filename = ""
+                st.session_state.jobs_list = []
                 st.session_state.matched_jobs = {}
                 st.rerun()
 
@@ -369,6 +398,7 @@ def main():
             st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
             if st.button("🚀 Fetch Online Jobs (Worldwide 24h)", type="primary", use_container_width=True):
                 with st.spinner(f"Aggregating live jobs from Jobicy, Remotive & global feeds posted in {search_date}..."):
+                    profile = st.session_state.candidate_profile or {}
                     discovered = discover_jobs(
                         search_query=search_query,
                         location=search_loc,
@@ -377,7 +407,9 @@ def main():
                         date_posted_filter=search_date,
                         source_preference=search_source,
                         rapidapi_key=st.session_state.rapidapi_key,
-                        limit=35
+                        limit=35,
+                        candidate_skills=profile.get("technical_skills", []),
+                        target_titles=profile.get("target_titles", []),
                     )
                     st.session_state.jobs_list = discovered
                     st.toast(f"Fetched {len(discovered)} global postings from {search_date}!", icon="🎯")
