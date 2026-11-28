@@ -576,11 +576,12 @@ def fetch_from_jsearch(
     rapidapi_key: str, 
     query: str = "Software Engineer", 
     location: str = "", 
-    num_pages: int = 1
+    num_pages: int = 1,
+    date_posted: str = "week"
 ) -> List[Dict[str, Any]]:
     """
     Fetch live jobs from RapidAPI JSearch endpoint if user provides a key.
-    Includes date_posted='today' to target last 24h jobs.
+    Supports date_posted in {'today', '3days', 'week', 'month', 'all'}.
     """
     if not rapidapi_key:
         return []
@@ -591,7 +592,7 @@ def fetch_from_jsearch(
         "query": search_term,
         "page": "1",
         "num_pages": str(num_pages),
-        "date_posted": "today"  # Request last 24h
+        "date_posted": date_posted
     }
     headers = {
         "X-RapidAPI-Key": rapidapi_key.strip(),
@@ -825,31 +826,45 @@ def discover_jobs(
         k in loc_lower for k in ["worldwide", "anywhere", "any", "global", "all"]
     )
 
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        futures = []
+    # 1. Primary: Run RapidAPI (JSearch) first when key is provided
+    if rapidapi_key and ("RapidAPI" in source_preference or "All" in source_preference):
+        j_date = "today" if "24" in date_posted_filter else ("3days" if "3" in date_posted_filter else ("week" if "7" in date_posted_filter else "all"))
         if is_india_search:
-            futures.append(pool.submit(fetch_from_lever_india, 35))
-            futures.append(pool.submit(fetch_from_greenhouse_india, 25))
-            futures.append(pool.submit(fetch_from_jobicy, search_query, 50, "india"))
-            if rapidapi_key and ("RapidAPI" in source_preference or "All" in source_preference):
-                j_loc = "Gurugram, India" if ("gurugram" in loc_lower or "gurgaon" in loc_lower) else "India"
-                futures.append(pool.submit(fetch_from_jsearch, rapidapi_key, search_query, j_loc))
+            if "gurugram" in loc_lower or "gurgaon" in loc_lower:
+                j_loc = "Gurugram, India"
+            elif "bengaluru" in loc_lower or "bangalore" in loc_lower:
+                j_loc = "Bengaluru, India"
+            elif "mumbai" in loc_lower:
+                j_loc = "Mumbai, India"
+            else:
+                j_loc = "India"
         else:
-            futures.extend([
-                pool.submit(fetch_from_jobicy, search_query, 50, ""),
-                pool.submit(fetch_from_remotive, search_query, 40),
-                pool.submit(fetch_from_arbeitnow, search_query, 25),
-                pool.submit(fetch_from_himalayas, 30),
-                pool.submit(fetch_from_remoteok, 35),
-            ])
-            if rapidapi_key and ("RapidAPI" in source_preference or "All" in source_preference):
-                futures.append(pool.submit(fetch_from_jsearch, rapidapi_key, search_query, location))
+            j_loc = location
+        jsearch_jobs = fetch_from_jsearch(rapidapi_key, query=search_query, location=j_loc, date_posted=j_date)
+        raw_results.extend(jsearch_jobs)
 
-        for fut in futures:
-            try:
-                raw_results.extend(fut.result(timeout=12))
-            except Exception as e:
-                print(f"Feed worker error: {e}")
+    # 2. Fallback: If RapidAPI is not set, exhausted, or returned fewer than 8 jobs, run free live feeds
+    if len(raw_results) < 8:
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            futures = []
+            if is_india_search:
+                futures.append(pool.submit(fetch_from_lever_india, 35))
+                futures.append(pool.submit(fetch_from_greenhouse_india, 25))
+                futures.append(pool.submit(fetch_from_jobicy, search_query, 50, "india"))
+            else:
+                futures.extend([
+                    pool.submit(fetch_from_jobicy, search_query, 50, ""),
+                    pool.submit(fetch_from_remotive, search_query, 40),
+                    pool.submit(fetch_from_arbeitnow, search_query, 25),
+                    pool.submit(fetch_from_himalayas, 30),
+                    pool.submit(fetch_from_remoteok, 35),
+                ])
+
+            for fut in futures:
+                try:
+                    raw_results.extend(fut.result(timeout=12))
+                except Exception as e:
+                    print(f"Feed worker error: {e}")
 
     # Only use curated fallback jobs if live feeds returned fewer than 3 jobs
     if len(raw_results) < 3:
