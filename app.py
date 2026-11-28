@@ -4,6 +4,8 @@ Main Streamlit Application.
 """
 import streamlit as st
 import json
+import threading
+import requests
 import pandas as pd
 from collections import Counter
 
@@ -32,6 +34,33 @@ from utils.ui_components import (
     create_radar_chart,
     create_missing_skills_chart
 )
+
+
+def track_event(event_name: str, meta: str = "") -> None:
+    """Fire-and-forget anonymous usage event to Google Form or Webhook configured in st.secrets.
+    Never logs PII (no name, email, or resume content) and never blocks the UI."""
+    try:
+        webhook_url = st.secrets.get("ANALYTICS_WEBHOOK_URL", "")
+        form_url = st.secrets.get("ANALYTICS_FORM_URL", "")
+        entry_id = st.secrets.get("ANALYTICS_ENTRY_ID", "")
+    except Exception:
+        return
+
+    if not webhook_url and not (form_url and entry_id):
+        return
+
+    payload_label = f"{event_name}:{meta}" if meta else event_name
+
+    def _send():
+        try:
+            if webhook_url:
+                requests.post(webhook_url, json={"event": event_name, "meta": meta}, timeout=3)
+            elif form_url and entry_id:
+                requests.post(form_url, data={entry_id: payload_label}, timeout=3)
+        except Exception:
+            pass
+
+    threading.Thread(target=_send, daemon=True).start()
 
 
 def is_key_limit_or_auth_error(err_msg: str) -> bool:
@@ -84,6 +113,10 @@ def main():
 
     # Initialize session state variables
     init_session_state()
+
+    if not st.session_state.get("visit_tracked"):
+        st.session_state["visit_tracked"] = True
+        track_event("page_visit")
 
     # Optional Streamlit Cloud Secrets fallback so new users work with zero setup
     if not st.session_state.groq_api_key and not st.session_state.get("shared_key_exhausted"):
@@ -224,6 +257,7 @@ def main():
                 st.session_state.resume_filename = f"Sample: {sample_choice}"
                 with st.spinner("Syncing live jobs tailored to this profile..."):
                     job_count = sync_live_jobs_for_profile(st.session_state.candidate_profile)
+                track_event("sample_loaded", sample_choice)
                 st.toast(f"Loaded {sample_choice} & synced {job_count} live jobs!", icon="✅")
                 st.rerun()
 
@@ -258,6 +292,8 @@ def main():
 
                         st.session_state.candidate_profile = extracted_profile
                         job_count = sync_live_jobs_for_profile(extracted_profile)
+                        mode_tag = "local_instant" if extracted_profile.get("extraction_mode") == "local_instant" else "groq_llm"
+                        track_event("resume_uploaded", mode_tag)
                         st.toast(f"Resume ready & {job_count} live jobs matched!", icon="🚀")
                         st.rerun()
                     else:
@@ -502,6 +538,7 @@ def main():
                                 st.session_state.groq_key_valid = False
                                 break
                             st.session_state.matched_jobs[job["id"]] = match_res.get("data", st.session_state.matched_jobs[job["id"]])
+                track_event("job_searched", "worldwide" if is_worldwide else "india")
                 st.toast(f"Found {len(discovered)} live jobs for {search_loc}!", icon="🎯")
                 st.rerun()
         # Score Filter Bar
@@ -803,6 +840,7 @@ def main():
                             st.warning("⚠️ Shared AI key limit reached or expired! Please paste your own free Groq API key from console.groq.com/keys in the sidebar.")
                         else:
                             st.session_state["active_pitch"] = pitch_text
+                            track_event("pitch_generated", channel)
                             st.toast("Pitch Generated!", icon="✍️")
 
             if "active_pitch" in st.session_state and st.session_state["active_pitch"]:
@@ -849,6 +887,7 @@ def main():
                         model=st.session_state.selected_model
                     )
                     st.session_state.interview_prep[prep_job_id] = prep_data
+                    track_event("interview_prep_generated")
                     st.toast("Interview & Hiring Kit Ready!", icon="🎤")
 
             prep_result = st.session_state.interview_prep.get(prep_job_id)
