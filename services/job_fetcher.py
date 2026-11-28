@@ -39,17 +39,20 @@ def parse_publication_datetime(raw_val: Any) -> Optional[datetime]:
     if not raw_val:
         return None
         
-    # Check numeric epoch
+    # Check numeric epoch (supports seconds or milliseconds)
     if isinstance(raw_val, (int, float)):
         try:
-            return datetime.fromtimestamp(raw_val, tz=timezone.utc)
+            ts = raw_val / 1000.0 if raw_val > 10**11 else raw_val
+            return datetime.fromtimestamp(ts, tz=timezone.utc)
         except Exception:
             return None
             
     val_str = str(raw_val).strip()
     if val_str.isdigit():
         try:
-            return datetime.fromtimestamp(int(val_str), tz=timezone.utc)
+            num = int(val_str)
+            ts = num / 1000.0 if num > 10**11 else num
+            return datetime.fromtimestamp(ts, tz=timezone.utc)
         except Exception:
             return None
 
@@ -137,13 +140,15 @@ def infer_candidate_level(exp_years: float, primary_role: str = "") -> str:
     return "Lead / Staff"
 
 
-def fetch_from_jobicy(search_query: str = "", limit: int = 50) -> List[Dict[str, Any]]:
+def fetch_from_jobicy(search_query: str = "", limit: int = 50, geo: str = "") -> List[Dict[str, Any]]:
     """
-    Fetch global remote jobs from Jobicy's developer API.
-    Zero API key required. Delivers real-time 24-hour worldwide postings.
+    Fetch global or region-specific remote jobs from Jobicy's developer API.
+    Zero API key required. Delivers real-time 24-hour postings.
     """
     url = "https://jobicy.com/api/v2/remote-jobs"
     params = {"count": str(min(50, max(10, limit)))}
+    if geo:
+        params["geo"] = geo
     
     headers = {
         "User-Agent": "CareerPilot-AI-Agent/2.0 (JobMatcher Global Bot)"
@@ -222,10 +227,15 @@ def fetch_from_remotive(search_query: str = "", limit: int = 40) -> List[Dict[st
 
     raw_jobs = []
     try:
-        # Remotive's ?search= parameter is strict on multi-word titles; only pass short queries,
-        # and fall back to the unfiltered feed if too few results come back.
-        query_words = [w for w in (search_query or "").strip().split() if len(w) > 2]
-        params = {"search": " ".join(query_words[:2])} if 1 <= len(query_words) <= 2 else {}
+        # Extract the best core domain keyword for Remotive's ?search= (skipping generic seniority words)
+        generic_words = {
+            "senior", "junior", "lead", "staff", "principal", "intern", "student",
+            "manager", "specialist", "strategist", "engineer", "developer", "associate", "and", "the", "for"
+        }
+        raw_words = [w for w in re.sub(r"[^\w\s]", " ", (search_query or "").lower()).split() if len(w) > 2]
+        domain_words = [w for w in raw_words if w not in generic_words]
+        remotive_query = domain_words[0] if domain_words else (" ".join(raw_words[:2]) if raw_words else "")
+        params = {"search": remotive_query} if remotive_query else {}
         response = requests.get(url, params=params, headers=headers, timeout=8)
         if response.status_code == 200:
             raw_jobs = response.json().get("jobs", [])
@@ -435,6 +445,68 @@ def fetch_from_remoteok(limit: int = 35) -> List[Dict[str, Any]]:
     except Exception as e:
         print(f"RemoteOK API request failed: {e}")
     return []
+
+
+def fetch_from_lever_india(limit_per_company: int = 30) -> List[Dict[str, Any]]:
+    """
+    Fetch live India jobs directly from public Lever ATS boards of major Indian tech companies
+    (Paytm, Meesho, CRED) covering Gurugram, Noida, Bengaluru, Mumbai, and Remote India.
+    Zero API key required.
+    """
+    companies = [
+        ("paytm", "Paytm"),
+        ("meesho", "Meesho"),
+        ("cred", "CRED"),
+    ]
+    headers = {"User-Agent": "CareerPilot-AI-Agent/2.0 (JobMatcher Bot)"}
+    standardized: List[Dict[str, Any]] = []
+
+    def _fetch_one(slug: str, name: str) -> List[Dict[str, Any]]:
+        url = f"https://api.lever.co/v0/postings/{slug}?mode=json"
+        out = []
+        try:
+            resp = requests.get(url, headers=headers, timeout=8)
+            if resp.status_code == 200:
+                items = resp.json()
+                for item in items[:limit_per_company]:
+                    cats = item.get("categories") or {}
+                    loc = cats.get("location") or "India"
+                    title = item.get("text", "Role")
+                    desc = strip_html(item.get("descriptionPlain") or item.get("description") or "")
+                    pub_dt = parse_publication_datetime(item.get("createdAt"))
+                    time_ago_label, hours_ago = calculate_time_ago(pub_dt)
+                    workplace = (item.get("workplaceType") or "").lower()
+                    is_remote = workplace == "remote" or "remote" in loc.lower()
+                    exp_level = detect_experience_level(title, desc)
+                    tags = [t for t in [cats.get("department"), cats.get("team"), "India"] if t]
+
+                    out.append({
+                        "id": f"lever_{slug}_{item.get('id', random.randint(1000, 9999))}",
+                        "title": title,
+                        "company": name,
+                        "location": f"{loc} (India)",
+                        "is_remote": is_remote,
+                        "job_type": cats.get("commitment") or "Full-time",
+                        "experience_level": exp_level,
+                        "posted_date": time_ago_label,
+                        "hours_ago": hours_ago,
+                        "salary": "Competitive / Disclosed in interview",
+                        "apply_url": item.get("applyUrl") or item.get("hostedUrl") or f"https://jobs.lever.co/{slug}",
+                        "description": desc,
+                        "description_snippet": desc[:280] + ("..." if len(desc) > 280 else ""),
+                        "tags": tags[:6],
+                        "company_logo": "",
+                        "source": f"{name} Official Board (India)"
+                    })
+        except Exception as e:
+            print(f"Lever {slug} fetch failed: {e}")
+        return out
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for res in pool.map(lambda c: _fetch_one(c[0], c[1]), companies):
+            standardized.extend(res)
+
+    return standardized
 
 
 def fetch_from_jsearch(
@@ -665,7 +737,7 @@ def discover_jobs(
     location: str = "Worldwide / Anywhere",
     remote_only: bool = True,
     experience_level: str = "Any",
-    date_posted_filter: str = "Last 24 Hours",
+    date_posted_filter: str = "Last 7 Days",
     source_preference: str = "All Available Sources",
     rapidapi_key: Optional[str] = None,
     limit: int = 35,
@@ -674,21 +746,40 @@ def discover_jobs(
     candidate_level: Optional[str] = None
 ) -> List[Dict[str, Any]]:
     """
-    Aggregates active jobs globally across all online sources concurrently with
-    real-time recency and resume-aware relevance ranking.
+    Aggregates active jobs across India or Worldwide online sources concurrently
+    with real-time recency and resume-aware relevance ranking.
     """
     raw_results: List[Dict[str, Any]] = []
+    loc_lower = (location or "").lower()
+    india_tokens = {
+        "india", "gurugram", "gurgaon", "noida", "delhi", "ncr",
+        "bengaluru", "bangalore", "mumbai", "hyderabad", "pune",
+        "chennai", "kolkata", "karnataka", "maharashtra", "haryana",
+        "uttar pradesh", "telangana", "tamil nadu"
+    }
+    is_india_search = any(tok in loc_lower for tok in india_tokens)
+    is_worldwide_search = not is_india_search and any(
+        k in loc_lower for k in ["worldwide", "anywhere", "any", "global", "all"]
+    )
 
     with ThreadPoolExecutor(max_workers=6) as pool:
-        futures = [
-            pool.submit(fetch_from_jobicy, search_query, 50),
-            pool.submit(fetch_from_remotive, search_query, 40),
-            pool.submit(fetch_from_arbeitnow, search_query, 25),
-            pool.submit(fetch_from_himalayas, 30),
-            pool.submit(fetch_from_remoteok, 35),
-        ]
-        if rapidapi_key and ("RapidAPI" in source_preference or "All" in source_preference):
-            futures.append(pool.submit(fetch_from_jsearch, rapidapi_key, search_query, location))
+        futures = []
+        if is_india_search:
+            futures.append(pool.submit(fetch_from_lever_india, 35))
+            futures.append(pool.submit(fetch_from_jobicy, search_query, 50, "india"))
+            if rapidapi_key and ("RapidAPI" in source_preference or "All" in source_preference):
+                j_loc = "Gurugram, India" if ("gurugram" in loc_lower or "gurgaon" in loc_lower) else "India"
+                futures.append(pool.submit(fetch_from_jsearch, rapidapi_key, search_query, j_loc))
+        else:
+            futures.extend([
+                pool.submit(fetch_from_jobicy, search_query, 50, ""),
+                pool.submit(fetch_from_remotive, search_query, 40),
+                pool.submit(fetch_from_arbeitnow, search_query, 25),
+                pool.submit(fetch_from_himalayas, 30),
+                pool.submit(fetch_from_remoteok, 35),
+            ])
+            if rapidapi_key and ("RapidAPI" in source_preference or "All" in source_preference):
+                futures.append(pool.submit(fetch_from_jsearch, rapidapi_key, search_query, location))
 
         for fut in futures:
             try:
@@ -709,9 +800,16 @@ def discover_jobs(
             seen.add(key)
             deduped.append(job)
 
-    # Prepare query tokens for relevance scoring
+    # Prepare query tokens for relevance scoring (prioritize domain words over generic titles)
+    generic_role_words = {
+        "the", "and", "for", "with", "senior", "junior", "lead", "staff", "principal",
+        "intern", "student", "entry", "mid", "level", "manager", "specialist", "strategist",
+        "associate", "assistant", "coordinator", "executive", "officer", "director", "head"
+    }
     query_clean = re.sub(r"[^\w\s]", " ", search_query.lower())
-    query_tokens = [w for w in query_clean.split() if len(w) > 2 and w not in ["the", "and", "for", "with"]]
+    all_q_tokens = [w for w in query_clean.split() if len(w) > 2]
+    domain_q_tokens = [w for w in all_q_tokens if w not in generic_role_words]
+    query_tokens = domain_q_tokens if domain_q_tokens else all_q_tokens
 
     # Score relevance for all jobs (using query + resume skills/titles + seniority alignment)
     for job in deduped:
@@ -731,8 +829,6 @@ def discover_jobs(
 
     # Apply Granular Filters
     filtered = []
-    loc_lower = location.lower()
-    is_worldwide_search = any(k in loc_lower for k in ["worldwide", "anywhere", "any", "global", "all"])
 
     # Determine maximum hours based on date filter
     max_hours = None
@@ -749,15 +845,31 @@ def discover_jobs(
         if max_hours is not None and hours > max_hours:
             continue
 
-        # Location Filter
-        if not is_worldwide_search:
-            job_loc = job.get("location", "").lower()
+        # Strict Location Filter: India shows ONLY India/APAC jobs; Worldwide shows global jobs
+        job_loc = job.get("location", "").lower()
+        if is_india_search:
+            specific_cities = [
+                c for c in ("gurugram", "gurgaon", "noida", "delhi", "ncr", "bengaluru", "bangalore", "mumbai", "hyderabad", "pune", "chennai")
+                if c in loc_lower
+            ]
+            if specific_cities:
+                city_aliases = set(specific_cities)
+                if "gurugram" in city_aliases or "gurgaon" in city_aliases:
+                    city_aliases.update({"gurugram", "gurgaon", "delhi", "ncr", "noida"})
+                if "bengaluru" in city_aliases or "bangalore" in city_aliases:
+                    city_aliases.update({"bengaluru", "bangalore"})
+                if not any(c in job_loc for c in city_aliases):
+                    continue
+            else:
+                if not any(tok in job_loc for tok in india_tokens | {"apac"}):
+                    continue
+        elif not is_worldwide_search:
             if loc_lower not in job_loc and not any(k in job_loc for k in ["worldwide", "anywhere", "global"]):
                 continue
 
-        # Remote Filter
-        if remote_only and not job.get("is_remote", False):
-            if "remote" not in job.get("location", "").lower():
+        # Remote Filter (for Worldwide searches, or India only if explicitly requested and enough remote India jobs exist)
+        if remote_only and not is_india_search and not job.get("is_remote", False):
+            if "remote" not in job_loc:
                 continue
 
         # Experience Level Filter
@@ -768,9 +880,25 @@ def discover_jobs(
 
         filtered.append(job)
 
-    # If date filter was too strict and returned fewer than 8 jobs, gracefully expand to freshest live matches
+    # If date filter was too strict and returned fewer than 8 jobs, gracefully expand within location scope
     if len(filtered) < 8:
-        filtered = deduped
+        if is_india_search:
+            india_only = [
+                j for j in deduped
+                if any(tok in j.get("location", "").lower() for tok in india_tokens | {"apac"})
+            ]
+            filtered = india_only if india_only else deduped
+        else:
+            filtered = deduped
+
+    # Drop unrelated / off-domain jobs when enough relevant matches exist
+    relevant_strong = [j for j in filtered if j.get("relevance_score", 0) >= 25]
+    if len(relevant_strong) >= 8:
+        filtered = relevant_strong
+    else:
+        relevant_ok = [j for j in filtered if j.get("relevance_score", 0) >= 18]
+        if len(relevant_ok) >= 5:
+            filtered = relevant_ok
 
     # Sort results:
     # 1. Relevance score descending

@@ -53,7 +53,7 @@ def sync_live_jobs_for_profile(profile: dict) -> int:
         location=st.session_state.get("search_location", "Worldwide / Anywhere"),
         remote_only=st.session_state.get("search_remote_only", True),
         experience_level=st.session_state.get("search_experience_level", "Any"),
-        date_posted_filter=st.session_state.get("search_date_posted", "Last 24 Hours"),
+        date_posted_filter=st.session_state.get("search_date_posted", "Last 7 Days"),
         rapidapi_key=st.session_state.get("rapidapi_key", ""),
         limit=35,
         candidate_skills=profile.get("technical_skills", []),
@@ -378,11 +378,24 @@ def main():
                 search_query = st.text_input("🎯 Role / Skills", value=st.session_state.search_query or default_query)
                 st.session_state.search_query = search_query
             with fcol2:
-                search_loc = st.text_input("🌍 Global Location", value=st.session_state.search_location)
+                loc_options = [
+                    "🇮🇳 India (All Cities & Remote)",
+                    "🌍 Worldwide / Anywhere",
+                    "📍 Gurugram / Delhi NCR",
+                    "📍 Bengaluru",
+                    "📍 Mumbai"
+                ]
+                curr_loc = st.session_state.search_location
+                loc_idx = 0 if "india" in curr_loc.lower() else 1
+                for i_loc, opt_loc in enumerate(loc_options):
+                    if curr_loc.lower() in opt_loc.lower() or opt_loc.lower() in curr_loc.lower():
+                        loc_idx = i_loc
+                        break
+                search_loc = st.selectbox("🌍 Location Scope", loc_options, index=loc_idx)
                 st.session_state.search_location = search_loc
             with fcol3:
                 date_options = ["🔥 Last 24 Hours", "Last 3 Days", "Last 7 Days", "Anytime"]
-                current_date = st.session_state.get("search_date_posted", "Last 24 Hours")
+                current_date = st.session_state.get("search_date_posted", "Last 7 Days")
                 date_idx = 0
                 for idx, opt in enumerate(date_options):
                     if current_date in opt or opt in current_date:

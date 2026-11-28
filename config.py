@@ -255,7 +255,7 @@ def init_session_state():
         "is_matching": False,
         "search_query": "Full Stack Engineer",
         "search_location": "Worldwide / Anywhere",
-        "search_date_posted": "Last 24 Hours",
+        "search_date_posted": "Last 7 Days",
         "search_remote_only": True,
         "search_experience_level": "Any",
         "search_source": "All Online Global Feeds",

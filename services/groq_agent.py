@@ -397,15 +397,16 @@ def generate_heuristic_match(candidate_profile: Dict[str, Any], job_details: Dic
     matched = [s for s in candidate_profile.get("technical_skills", []) if s.lower() in desc_text]
     overlap_count = len(matched)
     
-    calculated_score = min(92, max(35, 40 + overlap_count * 5))
+    calculated_score = min(92, max(25, 28 + overlap_count * 7))
     category = "High" if calculated_score >= 75 else ("Moderate" if calculated_score >= 50 else "Low")
+    role_label = candidate_profile.get("primary_role") or "target domain"
     
     return {
         "match_score": calculated_score,
         "match_category": category,
-        "ats_compatibility_score": calculated_score - 5,
+        "ats_compatibility_score": max(20, calculated_score - 5),
         "fit_reasons": [
-            f"Demonstrated core competence in {', '.join(matched[:3]) if matched else 'relevant engineering principles'}",
+            f"Demonstrated core competence in {', '.join(matched[:3]) if matched else role_label}",
             f"Aligned with {job_details.get('title', 'target role')} experience profile"
         ],
         "skill_gaps": ["Review job description for niche platform requirements"],
