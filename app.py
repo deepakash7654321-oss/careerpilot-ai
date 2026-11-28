@@ -17,9 +17,11 @@ from services.groq_agent import (
     validate_groq_key,
     extract_resume_intelligence,
     match_resume_to_job,
-    generate_custom_pitch
+    generate_custom_pitch,
+    generate_heuristic_match,
+    generate_interview_prep
 )
-from services.job_fetcher import discover_jobs
+from services.job_fetcher import discover_jobs, infer_candidate_level
 from utils.ui_components import (
     inject_custom_css,
     render_hero_banner,
@@ -33,7 +35,8 @@ from utils.ui_components import (
 
 
 def sync_live_jobs_for_profile(profile: dict) -> int:
-    """Fetch and rank live internet jobs tailored to the candidate's resume profile."""
+    """Fetch and rank live internet jobs tailored to the candidate's resume profile,
+    and immediately score them so every card shows instant resume-fit feedback."""
     role_query = (
         (profile.get("target_titles") or [None])[0]
         or profile.get("primary_role")
@@ -41,6 +44,10 @@ def sync_live_jobs_for_profile(profile: dict) -> int:
         or "Software Engineer"
     )
     st.session_state.search_query = role_query
+    cand_level = infer_candidate_level(
+        profile.get("total_experience_years", 0) or 0,
+        profile.get("primary_role", "")
+    )
     discovered = discover_jobs(
         search_query=role_query,
         location=st.session_state.get("search_location", "Worldwide / Anywhere"),
@@ -51,9 +58,13 @@ def sync_live_jobs_for_profile(profile: dict) -> int:
         limit=35,
         candidate_skills=profile.get("technical_skills", []),
         target_titles=profile.get("target_titles", []),
+        candidate_level=cand_level,
     )
     st.session_state.jobs_list = discovered
-    st.session_state.matched_jobs = {}
+    st.session_state.matched_jobs = {
+        job["id"]: generate_heuristic_match(profile, job)
+        for job in discovered
+    }
     return len(discovered)
 
 
@@ -235,11 +246,12 @@ def main():
     # ---------------------------------------------------------
     # MAIN PANEL TABS
     # ---------------------------------------------------------
-    tab_profile, tab_jobs, tab_analytics, tab_outreach = st.tabs([
+    tab_profile, tab_jobs, tab_analytics, tab_outreach, tab_interview = st.tabs([
         "👤 Candidate Profile & Skill Matrix",
         "🎯 Live Job Feed & Match Radar",
         "📊 ATS Analytics & Gap Radar",
-        "✉️ 1-Click Outreach Generator"
+        "✉️ 1-Click Outreach Generator",
+        "🎤 Interview & Hiring Prep"
     ])
 
     # =========================================================
@@ -379,7 +391,7 @@ def main():
                 search_date = st.selectbox("⏱️ Date Posted", date_options, index=date_idx)
                 st.session_state.search_date_posted = search_date
             with fcol4:
-                search_exp = st.selectbox("Experience", ["Any", "Senior", "Mid-Level", "Lead / Staff", "Entry"], index=0)
+                search_exp = st.selectbox("Experience", ["Any", "Intern / Student", "Entry", "Mid-Level", "Senior", "Lead / Staff"], index=0)
                 st.session_state.search_experience_level = search_exp
             with fcol5:
                 st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
@@ -397,8 +409,12 @@ def main():
         with scol2:
             st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
             if st.button("🚀 Fetch Online Jobs (Worldwide 24h)", type="primary", use_container_width=True):
-                with st.spinner(f"Aggregating live jobs from Jobicy, Remotive & global feeds posted in {search_date}..."):
+                with st.spinner(f"Aggregating live jobs from Jobicy, Remotive, Himalayas, RemoteOK & Arbeitnow..."):
                     profile = st.session_state.candidate_profile or {}
+                    cand_level = (
+                        infer_candidate_level(profile.get("total_experience_years", 0) or 0, profile.get("primary_role", ""))
+                        if profile else None
+                    )
                     discovered = discover_jobs(
                         search_query=search_query,
                         location=search_loc,
@@ -410,9 +426,15 @@ def main():
                         limit=35,
                         candidate_skills=profile.get("technical_skills", []),
                         target_titles=profile.get("target_titles", []),
+                        candidate_level=cand_level,
                     )
                     st.session_state.jobs_list = discovered
-                    st.toast(f"Fetched {len(discovered)} global postings from {search_date}!", icon="🎯")
+                    if profile:
+                        st.session_state.matched_jobs = {
+                            job["id"]: generate_heuristic_match(profile, job)
+                            for job in discovered
+                        }
+                    st.toast(f"Fetched {len(discovered)} live global postings!", icon="🎯")
                     st.rerun()
 
         with scol3:
@@ -471,7 +493,13 @@ def main():
             elif score_filter == "Moderate Matches (>=50%)":
                 display_jobs = [j for j in display_jobs if st.session_state.matched_jobs.get(j["id"], {}).get("match_score", 0) >= 50]
 
-            st.markdown(f"**Showing {len(display_jobs)} opportunities**")
+            saved_cnt = sum(1 for v in st.session_state.job_statuses.values() if v == "⭐ Saved")
+            applied_cnt = sum(1 for v in st.session_state.job_statuses.values() if v == "✅ Applied")
+            interview_cnt = sum(1 for v in st.session_state.job_statuses.values() if v == "🎤 Interviewing")
+            st.markdown(
+                f"**Showing {len(display_jobs)} live opportunities** &nbsp;|&nbsp; "
+                f"⭐ Saved: **{saved_cnt}** &nbsp;&bull;&nbsp; ✅ Applied: **{applied_cnt}** &nbsp;&bull;&nbsp; 🎤 Interviewing: **{interview_cnt}**"
+            )
 
             # Render Job Cards
             for job in display_jobs:
@@ -551,7 +579,7 @@ def main():
                                 st.markdown(render_skill_pills(ats_kw, "ats"), unsafe_allow_html=True)
 
                     # Action buttons in bottom row
-                    bcol1, bcol2, bcol3 = st.columns([1.5, 1.5, 1.2])
+                    bcol1, bcol2, bcol3, bcol4 = st.columns([1.4, 1.4, 1.1, 1.1])
                     with bcol1:
                         if job.get("apply_url"):
                             st.link_button("🔗 View & Apply to Role", job["apply_url"], use_container_width=True)
@@ -568,6 +596,22 @@ def main():
                         with st.popover("📄 Full Job Spec", use_container_width=True):
                             st.markdown(f"### {job['title']} at {job['company']}")
                             st.markdown(job.get("description", "No extended description provided."))
+                    with bcol4:
+                        status_opts = ["New", "⭐ Saved", "✅ Applied", "🎤 Interviewing"]
+                        curr_status = st.session_state.job_statuses.get(job_id, "New")
+                        new_status = st.selectbox(
+                            "Status",
+                            status_opts,
+                            index=status_opts.index(curr_status) if curr_status in status_opts else 0,
+                            key=f"status_{job_id}",
+                            label_visibility="collapsed"
+                        )
+                        if new_status != curr_status:
+                            if new_status == "New":
+                                st.session_state.job_statuses.pop(job_id, None)
+                            else:
+                                st.session_state.job_statuses[job_id] = new_status
+                            st.rerun()
 
                     st.markdown('</div>', unsafe_allow_html=True)
                     st.markdown("<div style='height: 10px;'></div>", unsafe_allow_html=True)
@@ -729,6 +773,59 @@ def main():
                         mime="text/plain",
                         use_container_width=True
                     )
+
+    # =========================================================
+    # TAB 5: INTERVIEW & HIRING PREP
+    # =========================================================
+    with tab_interview:
+        st.markdown("### 🎤 Interview & Hiring Readiness Studio")
+        st.caption("From student/fresher internships to senior roles — get your 30-second pitch, likely interview questions, and pre-apply checklist.")
+
+        if not st.session_state.candidate_profile or not st.session_state.jobs_list:
+            st.info("💡 Upload your resume (or load a sample profile) in the sidebar to auto-sync live jobs and unlock tailored interview prep.")
+        else:
+            prep_titles = [f"{j['title']} @ {j['company']}" for j in st.session_state.jobs_list]
+            prep_idx = st.selectbox(
+                "Select Job to Prepare For",
+                options=range(len(prep_titles)),
+                format_func=lambda i: prep_titles[i],
+                key="interview_job_select"
+            )
+            prep_job = st.session_state.jobs_list[prep_idx]
+            prep_job_id = prep_job["id"]
+
+            if st.button("🎯 Generate Interview & Hiring Kit", type="primary"):
+                with st.spinner(f"Building interview prep for {prep_job['title']} at {prep_job['company']}..."):
+                    prep_data = generate_interview_prep(
+                        api_key=st.session_state.groq_api_key,
+                        candidate_profile=st.session_state.candidate_profile,
+                        job_details=prep_job,
+                        model=st.session_state.selected_model
+                    )
+                    st.session_state.interview_prep[prep_job_id] = prep_data
+                    st.toast("Interview & Hiring Kit Ready!", icon="🎤")
+
+            prep_result = st.session_state.interview_prep.get(prep_job_id)
+            if prep_result:
+                st.markdown("#### 🗣️ Your 30-Second Elevator Pitch")
+                st.info(prep_result.get("elevator_pitch", ""))
+
+                icol1, icol2 = st.columns(2)
+                with icol1:
+                    st.markdown("#### 💻 Likely Technical Questions")
+                    for idx_q, q in enumerate(prep_result.get("technical_questions", []), 1):
+                        with st.expander(f"Q{idx_q}: {q.get('question', '')}", expanded=(idx_q == 1)):
+                            st.markdown(f"**What Interviewers Look For:** {q.get('focus', '')}")
+
+                with icol2:
+                    st.markdown("#### 🤝 Behavioral & Culture Questions")
+                    for idx_b, b in enumerate(prep_result.get("behavioral_questions", []), 1):
+                        with st.expander(f"B{idx_b}: {b.get('question', '')}", expanded=True):
+                            st.markdown(f"**How to Answer:** {b.get('focus', '')}")
+
+                    st.markdown("#### ✅ Pre-Apply Resume Checklist")
+                    for item in prep_result.get("pre_apply_checklist", []):
+                        st.markdown(f"- {item}")
 
 
 if __name__ == "__main__":

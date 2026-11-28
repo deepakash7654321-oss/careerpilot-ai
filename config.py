@@ -73,6 +73,55 @@ COLOR_PALETTE = {
 
 # Sample Resumes for 1-Click Showcase
 SAMPLE_PROFILES = {
+    "Student / Fresher AI & Web Intern": {
+        "full_name": "Aarav Sharma",
+        "email": "aarav.sharma.dev@gmail.com",
+        "phone": "+91 98765 43210",
+        "linkedin_url": "https://linkedin.com/in/aarav-sharma-dev",
+        "portfolio_url": "https://github.com/aarav-sharma-dev",
+        "primary_role": "Software & AI Engineering Intern",
+        "target_titles": [
+            "Software Engineering Intern",
+            "Python Developer Intern",
+            "Full Stack Developer",
+            "Junior AI Engineer",
+            "Frontend Developer Intern"
+        ],
+        "total_experience_years": 0.5,
+        "summary": "Final-year B.Tech Computer Science student with hands-on project experience in Python, React, FastAPI, and LLM APIs. Built 3 full-stack web apps and open-source automation tools; seeking an internship or entry-level software role.",
+        "technical_skills": [
+            "Python", "JavaScript", "TypeScript", "React", "HTML", "CSS",
+            "FastAPI", "Node.js", "SQL", "Git", "Docker", "TailwindCSS", "REST APIs"
+        ],
+        "soft_skills": [
+            "Fast Learner", "Problem Solving", "Team Collaboration", "Communication"
+        ],
+        "domain_expertise": [
+            "Full-Stack Web Development", "AI/LLM Integrations", "Backend APIs"
+        ],
+        "education": [
+            "B.Tech in Computer Science & Engineering (2022 - 2026)"
+        ],
+        "notable_achievements": [
+            "Built an AI Resume & Job Matcher web app using Python, Streamlit, and Groq API.",
+            "Solved 350+ DSA problems and contributed to 2 college hackathon-winning projects."
+        ],
+        "raw_text": """Aarav Sharma | Software & AI Engineering Intern
+aarav.sharma.dev@gmail.com | +91 98765 43210 | Bengaluru, India
+
+SUMMARY
+Final-year B.Tech CSE student passionate about building full-stack web applications and AI-powered tools with Python, React, and FastAPI.
+
+SKILLS
+Python, JavaScript, TypeScript, React, FastAPI, Node.js, SQL, Git, Docker, TailwindCSS, REST APIs
+
+PROJECTS
+- CareerPilot AI: Built an autonomous job matcher using Python, Streamlit, and Groq LLM APIs.
+- CampusConnect: Full-stack student portal in React and Node.js serving 500+ students.
+
+EDUCATION
+B.Tech in Computer Science & Engineering (Expected 2026)"""
+    },
     "Senior Full-Stack AI Engineer": {
         "full_name": "Alex Vance",
         "email": "alex.vance.dev@gmail.com",
@@ -201,6 +250,8 @@ def init_session_state():
         "candidate_profile": None,
         "jobs_list": [],
         "matched_jobs": {},  # job_id -> match analysis dict
+        "job_statuses": {},  # job_id -> Saved / Applied / Interviewing
+        "interview_prep": {},  # job_id -> prep dict
         "is_matching": False,
         "search_query": "Full Stack Engineer",
         "search_location": "Worldwide / Anywhere",

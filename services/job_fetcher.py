@@ -13,6 +13,7 @@ import re
 import html
 import random
 import requests
+from concurrent.futures import ThreadPoolExecutor
 from bs4 import BeautifulSoup
 from datetime import datetime, timezone, timedelta
 from typing import List, Dict, Any, Optional, Tuple
@@ -107,16 +108,33 @@ def calculate_time_ago(pub_dt: Optional[datetime]) -> Tuple[str, float]:
 
 def detect_experience_level(title: str, description: str) -> str:
     """Infer experience level from title and description text."""
+    title_low = title.lower()
     combined = (title + " " + description[:1000]).lower()
-    
+
+    if any(k in title_low for k in ["intern", "internship", "apprentice", "trainee", "student"]):
+        return "Intern / Student"
     if any(k in combined for k in ["staff", "principal", "director", "head of", "lead", "architect"]):
         return "Lead / Staff"
     elif any(k in combined for k in ["senior", "sr.", "sr ", "expert", "5+ years", "6+ years", "7+ years", "8+ years"]):
         return "Senior"
-    elif any(k in combined for k in ["entry", "junior", "jr.", "associate", "graduate", "intern"]):
+    elif any(k in combined for k in ["entry", "junior", "jr.", "associate", "graduate", "fresher", "0-1 year", "0-2 year"]):
         return "Entry"
     else:
         return "Mid-Level"
+
+
+def infer_candidate_level(exp_years: float, primary_role: str = "") -> str:
+    """Infer candidate seniority bucket from experience years and role."""
+    role_low = (primary_role or "").lower()
+    if any(k in role_low for k in ["intern", "student", "fresher", "trainee"]):
+        return "Intern / Student"
+    if exp_years <= 1.5:
+        return "Entry"
+    if exp_years < 4.5:
+        return "Mid-Level"
+    if exp_years < 7.5:
+        return "Senior"
+    return "Lead / Staff"
 
 
 def fetch_from_jobicy(search_query: str = "", limit: int = 50) -> List[Dict[str, Any]]:
@@ -303,6 +321,119 @@ def fetch_from_arbeitnow(search_query: str = "", limit: int = 25) -> List[Dict[s
     except Exception as e:
         print(f"Arbeitnow API request failed: {e}")
         
+    return []
+
+
+def fetch_from_himalayas(limit: int = 30) -> List[Dict[str, Any]]:
+    """
+    Fetch live global remote jobs from Himalayas public API.
+    Zero API key required; includes seniority & salary metadata.
+    """
+    url = "https://himalayas.app/jobs/api"
+    params = {"limit": str(min(50, limit))}
+    headers = {"User-Agent": "CareerPilot-AI-Agent/2.0 (JobMatcher Bot)"}
+    try:
+        response = requests.get(url, params=params, headers=headers, timeout=8)
+        if response.status_code == 200:
+            raw_jobs = response.json().get("jobs", [])
+            standardized = []
+            for item in raw_jobs[:limit]:
+                clean_desc = strip_html(item.get("description") or item.get("excerpt") or "")
+                title = item.get("title", "Tech Role")
+                company = item.get("companyName", "Tech Company")
+                pub_dt = parse_publication_datetime(item.get("pubDate"))
+                time_ago_label, hours_ago = calculate_time_ago(pub_dt)
+
+                seniority = item.get("seniority") or []
+                exp_level = detect_experience_level(title + " " + " ".join(seniority), clean_desc)
+
+                min_sal = item.get("minSalary")
+                max_sal = item.get("maxSalary")
+                cur = item.get("currency") or "USD"
+                if min_sal and max_sal:
+                    salary_str = f"{cur} {int(min_sal):,} - {int(max_sal):,}"
+                elif min_sal:
+                    salary_str = f"From {cur} {int(min_sal):,}"
+                else:
+                    salary_str = "Disclosed in interview"
+
+                locs = item.get("locationRestrictions") or []
+                location_str = f"{', '.join(locs[:2])} (Remote)" if locs else "Worldwide (Remote)"
+
+                standardized.append({
+                    "id": f"himalayas_{abs(hash(item.get('guid') or title + company)) % 10**8}",
+                    "title": title,
+                    "company": company,
+                    "location": location_str,
+                    "is_remote": True,
+                    "job_type": item.get("employmentType") or "Full-time",
+                    "experience_level": exp_level,
+                    "posted_date": time_ago_label,
+                    "hours_ago": hours_ago,
+                    "salary": salary_str,
+                    "apply_url": item.get("applicationLink") or "https://himalayas.app/jobs",
+                    "description": clean_desc,
+                    "description_snippet": clean_desc[:280] + ("..." if len(clean_desc) > 280 else ""),
+                    "tags": (item.get("categories") or [])[:6] + ["Himalayas Live"],
+                    "company_logo": item.get("companyLogo", ""),
+                    "source": "Himalayas Global API"
+                })
+            return standardized
+    except Exception as e:
+        print(f"Himalayas API request failed: {e}")
+    return []
+
+
+def fetch_from_remoteok(limit: int = 35) -> List[Dict[str, Any]]:
+    """
+    Fetch live global remote tech jobs from RemoteOK's public JSON API.
+    Zero API key required.
+    """
+    url = "https://remoteok.com/api"
+    headers = {"User-Agent": "CareerPilot-AI-Agent/2.0 (JobMatcher Bot)"}
+    try:
+        response = requests.get(url, headers=headers, timeout=8)
+        if response.status_code == 200:
+            raw = response.json()
+            # Element 0 is API legal/metadata notice
+            raw_jobs = [item for item in raw[1:] if isinstance(item, dict) and item.get("position")]
+            standardized = []
+            for item in raw_jobs[:limit]:
+                clean_desc = strip_html(item.get("description", ""))
+                title = item.get("position", "Software Role")
+                company = item.get("company", "Remote Tech Co")
+                pub_dt = parse_publication_datetime(item.get("epoch") or item.get("date"))
+                time_ago_label, hours_ago = calculate_time_ago(pub_dt)
+                exp_level = detect_experience_level(title, clean_desc)
+
+                min_sal = item.get("salary_min")
+                max_sal = item.get("salary_max")
+                if min_sal and max_sal and int(min_sal) > 0:
+                    salary_str = f"${int(min_sal):,} - ${int(max_sal):,}/yr"
+                else:
+                    salary_str = "Competitive / Disclosed in interview"
+
+                standardized.append({
+                    "id": f"remoteok_{item.get('id', random.randint(10000, 99999))}",
+                    "title": title,
+                    "company": company,
+                    "location": item.get("location") or "Worldwide (Remote)",
+                    "is_remote": True,
+                    "job_type": "Full-time",
+                    "experience_level": exp_level,
+                    "posted_date": time_ago_label,
+                    "hours_ago": hours_ago,
+                    "salary": salary_str,
+                    "apply_url": item.get("apply_url") or item.get("url") or "https://remoteok.com",
+                    "description": clean_desc,
+                    "description_snippet": clean_desc[:280] + ("..." if len(clean_desc) > 280 else ""),
+                    "tags": (item.get("tags") or [])[:8],
+                    "company_logo": item.get("company_logo") or item.get("logo") or "",
+                    "source": "RemoteOK Live API"
+                })
+            return standardized
+    except Exception as e:
+        print(f"RemoteOK API request failed: {e}")
     return []
 
 
@@ -539,32 +670,33 @@ def discover_jobs(
     rapidapi_key: Optional[str] = None,
     limit: int = 35,
     candidate_skills: Optional[List[str]] = None,
-    target_titles: Optional[List[str]] = None
+    target_titles: Optional[List[str]] = None,
+    candidate_level: Optional[str] = None
 ) -> List[Dict[str, Any]]:
     """
-    Aggregates active jobs globally across all online sources with
+    Aggregates active jobs globally across all online sources concurrently with
     real-time recency and resume-aware relevance ranking.
     """
     raw_results: List[Dict[str, Any]] = []
-    
-    # 1. Fetch from Jobicy (specializes in live global 24h remote jobs)
-    jobicy_jobs = fetch_from_jobicy(search_query=search_query, limit=50)
-    raw_results.extend(jobicy_jobs)
 
-    # 2. Fetch from Remotive (worldwide developer API)
-    remotive_jobs = fetch_from_remotive(search_query=search_query, limit=40)
-    raw_results.extend(remotive_jobs)
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futures = [
+            pool.submit(fetch_from_jobicy, search_query, 50),
+            pool.submit(fetch_from_remotive, search_query, 40),
+            pool.submit(fetch_from_arbeitnow, search_query, 25),
+            pool.submit(fetch_from_himalayas, 30),
+            pool.submit(fetch_from_remoteok, 35),
+        ]
+        if rapidapi_key and ("RapidAPI" in source_preference or "All" in source_preference):
+            futures.append(pool.submit(fetch_from_jsearch, rapidapi_key, search_query, location))
 
-    # 3. Fetch from Arbeitnow (European & global board)
-    arbeitnow_jobs = fetch_from_arbeitnow(search_query=search_query, limit=25)
-    raw_results.extend(arbeitnow_jobs)
+        for fut in futures:
+            try:
+                raw_results.extend(fut.result(timeout=12))
+            except Exception as e:
+                print(f"Feed worker error: {e}")
 
-    # 4. RapidAPI JSearch if key provided
-    if rapidapi_key and ("RapidAPI" in source_preference or "All" in source_preference):
-        jsearch_jobs = fetch_from_jsearch(rapidapi_key, query=search_query, location=location)
-        raw_results.extend(jsearch_jobs)
-
-    # 5. Only use curated fallback jobs if live feeds returned fewer than 3 jobs
+    # Only use curated fallback jobs if live feeds returned fewer than 3 jobs
     if len(raw_results) < 3:
         raw_results.extend(get_curated_fallback_jobs())
 
@@ -581,14 +713,21 @@ def discover_jobs(
     query_clean = re.sub(r"[^\w\s]", " ", search_query.lower())
     query_tokens = [w for w in query_clean.split() if len(w) > 2 and w not in ["the", "and", "for", "with"]]
 
-    # Score relevance for all jobs (using query + resume skills/titles)
+    # Score relevance for all jobs (using query + resume skills/titles + seniority alignment)
     for job in deduped:
-        job["relevance_score"] = calculate_relevance_score(
+        base_rel = calculate_relevance_score(
             job,
             query_tokens,
             candidate_skills=candidate_skills,
             target_titles=target_titles
         )
+        if candidate_level:
+            job_exp = job.get("experience_level", "")
+            if candidate_level in ("Intern / Student", "Entry") and job_exp in ("Intern / Student", "Entry"):
+                base_rel = min(100, base_rel + 15)
+            elif candidate_level == job_exp:
+                base_rel = min(100, base_rel + 10)
+        job["relevance_score"] = base_rel
 
     # Apply Granular Filters
     filtered = []

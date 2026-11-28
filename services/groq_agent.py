@@ -475,3 +475,104 @@ Job Snippet: {job_details.get('description_snippet', job_details.get('descriptio
         return response.choices[0].message.content.strip()
     except Exception as e:
         return f"Could not generate pitch: {str(e)}"
+
+
+def generate_interview_prep(
+    api_key: str,
+    candidate_profile: Dict[str, Any],
+    job_details: Dict[str, Any],
+    model: str = DEFAULT_MODEL
+) -> Dict[str, Any]:
+    """
+    Generate role-specific interview questions, 30s elevator pitch, and pre-apply checklist.
+    Falls back to smart heuristic prep if no API key is provided or a network error occurs.
+    """
+    role = job_details.get("title", "Software Role")
+    company = job_details.get("company", "the company")
+    cand_name = candidate_profile.get("full_name", "Candidate")
+    cand_role = candidate_profile.get("primary_role", "Developer")
+    exp_years = candidate_profile.get("total_experience_years", 0) or 0
+    skills = candidate_profile.get("technical_skills", [])[:8]
+    level_hint = "student/entry-level" if exp_years <= 1.5 else "experienced professional"
+
+    fallback = {
+        "elevator_pitch": (
+            f"Hi, I'm {cand_name}, a {cand_role} with hands-on experience in "
+            f"{', '.join(skills[:4]) if skills else 'software development'}. "
+            f"I saw {company}'s opening for {role} and I'm excited to bring my practical project experience "
+            f"and fast execution to help your team ship reliable features."
+        ),
+        "technical_questions": [
+            {
+                "question": f"Walk me through a project where you used {skills[0] if skills else 'your core tech stack'} to solve a real problem.",
+                "focus": "Architecture choices, trade-offs, debugging, and measurable outcomes."
+            },
+            {
+                "question": f"How would you design and test a core feature for {role} at {company}?",
+                "focus": "Clean API/component boundaries, edge cases, and error handling."
+            },
+            {
+                "question": "What happens from the moment a user submits a request in a web app until the response renders?",
+                "focus": "HTTP/REST fundamentals, state management, database queries, and latency."
+            },
+            {
+                "question": "Describe a tough bug you fixed recently and how you isolated the root cause.",
+                "focus": "Systematic debugging, logs, reproduction steps, and prevention."
+            }
+        ],
+        "behavioral_questions": [
+            {
+                "question": "Tell me about a time you had to learn a new technology quickly under a deadline.",
+                "focus": "Use STAR (Situation, Task, Action, Result) and highlight ownership."
+            },
+            {
+                "question": f"Why {company}, and why this {role} position right now?",
+                "focus": "Connect their product/mission directly to your skills and career goals."
+            }
+        ],
+        "pre_apply_checklist": [
+            f"Highlight {', '.join(skills[:3]) if skills else 'top relevant skills'} in the top 3rd of your resume.",
+            f"Add 1–2 quantified project bullets relevant to {role}.",
+            "Include a working GitHub/portfolio link and send a concise LinkedIn note after applying."
+        ]
+    }
+
+    if not api_key or not api_key.strip():
+        return fallback
+
+    try:
+        client = get_groq_client(api_key)
+        system_prompt = """You are a Technical Hiring Manager and Career Coach.
+Return ONLY valid JSON with these exact keys:
+{
+  "elevator_pitch": "A crisp 30-second self-introduction tailored to the candidate's level and this role",
+  "technical_questions": [{"question": "...", "focus": "..."}],
+  "behavioral_questions": [{"question": "...", "focus": "..."}],
+  "pre_apply_checklist": ["...", "...", "..."]
+}
+Provide 4 technical_questions, 2 behavioral_questions, and 3 pre_apply_checklist items."""
+
+        user_prompt = f"""Candidate Level: {level_hint} ({exp_years} years)
+Role: {cand_role}
+Skills: {', '.join(skills)}
+Achievements: {'; '.join(candidate_profile.get('notable_achievements', [])[:2])}
+
+Target Job: {role} at {company}
+Job Description: {job_details.get('description', '')[:1500]}"""
+
+        response, _ = call_groq_chat_completion(
+            client=client,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt}
+            ],
+            requested_model=model,
+            temperature=0.25,
+            max_tokens=1100
+        )
+        parsed = extract_json_from_text(response.choices[0].message.content)
+        for k, v in fallback.items():
+            parsed.setdefault(k, v)
+        return parsed
+    except Exception:
+        return fallback
