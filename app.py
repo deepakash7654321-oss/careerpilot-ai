@@ -367,8 +367,9 @@ def main():
         st.markdown("### 🔍 Live Job Discovery & Radar")
         
         # Search Filters Header
+        # Simple, Clean Search Filters Row
         with st.container():
-            fcol1, fcol2, fcol3, fcol4, fcol5 = st.columns([1.6, 1.3, 1.2, 1.0, 0.9])
+            fcol1, fcol2, fcol3, fcol4 = st.columns([1.8, 1.5, 1.1, 1.0])
             
             default_query = "Full Stack Engineer"
             if st.session_state.candidate_profile and st.session_state.candidate_profile.get("primary_role"):
@@ -391,12 +392,12 @@ def main():
                     if curr_loc.lower() in opt_loc.lower() or opt_loc.lower() in curr_loc.lower():
                         loc_idx = i_loc
                         break
-                search_loc = st.selectbox("🌍 Location Scope", loc_options, index=loc_idx)
+                search_loc = st.selectbox("🌍 Location (India / Worldwide)", loc_options, index=loc_idx)
                 st.session_state.search_location = search_loc
             with fcol3:
                 date_options = ["🔥 Last 24 Hours", "Last 3 Days", "Last 7 Days", "Anytime"]
                 current_date = st.session_state.get("search_date_posted", "Last 7 Days")
-                date_idx = 0
+                date_idx = 2
                 for idx, opt in enumerate(date_options):
                     if current_date in opt or opt in current_date:
                         date_idx = idx
@@ -406,78 +407,47 @@ def main():
             with fcol4:
                 search_exp = st.selectbox("Experience", ["Any", "Intern / Student", "Entry", "Mid-Level", "Senior", "Lead / Staff"], index=0)
                 st.session_state.search_experience_level = search_exp
-            with fcol5:
-                st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
-                search_remote = st.checkbox("Remote Only", value=st.session_state.search_remote_only)
-                st.session_state.search_remote_only = search_remote
 
-        # Source & Search Actions Row
-        scol1, scol2, scol3 = st.columns([1.6, 1.8, 1.2])
-        with scol1:
-            source_options = ["All Online Global Feeds (Jobicy + Remotive + Board)", "Public Feeds Only"]
-            if st.session_state.rapidapi_key:
-                source_options.append("RapidAPI (JSearch)")
-            search_source = st.selectbox("Feed Aggregator Engine", source_options, index=0)
-
-        with scol2:
-            st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
-            if st.button("🚀 Fetch Online Jobs (Worldwide 24h)", type="primary", use_container_width=True):
-                with st.spinner(f"Aggregating live jobs from Jobicy, Remotive, Himalayas, RemoteOK & Arbeitnow..."):
-                    profile = st.session_state.candidate_profile or {}
-                    cand_level = (
-                        infer_candidate_level(profile.get("total_experience_years", 0) or 0, profile.get("primary_role", ""))
-                        if profile else None
-                    )
-                    discovered = discover_jobs(
-                        search_query=search_query,
-                        location=search_loc,
-                        remote_only=search_remote,
-                        experience_level=search_exp,
-                        date_posted_filter=search_date,
-                        source_preference=search_source,
-                        rapidapi_key=st.session_state.rapidapi_key,
-                        limit=35,
-                        candidate_skills=profile.get("technical_skills", []),
-                        target_titles=profile.get("target_titles", []),
-                        candidate_level=cand_level,
-                    )
-                    st.session_state.jobs_list = discovered
-                    if profile:
-                        st.session_state.matched_jobs = {
-                            job["id"]: generate_heuristic_match(profile, job)
-                            for job in discovered
-                        }
-                    st.toast(f"Fetched {len(discovered)} live global postings!", icon="🎯")
-                    st.rerun()
-
-        with scol3:
-            st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
-            if st.session_state.jobs_list and st.session_state.candidate_profile:
-                if st.button("⚡ Run AI Matchmaking", use_container_width=True):
-                    if not st.session_state.groq_api_key:
-                        st.error("Please provide your Groq API key in the sidebar.")
-                    else:
-                        progress_bar = st.progress(0, text="Initializing Groq matchmaking agent...")
-                        total_jobs = len(st.session_state.jobs_list)
-                        
-                        for idx, job in enumerate(st.session_state.jobs_list):
-                            job_id = job["id"]
-                            progress_pct = int((idx + 1) / total_jobs * 100)
-                            progress_bar.progress(
-                                progress_pct,
-                                text=f"Scoring role {idx + 1}/{total_jobs}: {job['title']} at {job['company']}..."
-                            )
-                            
+        # Single Primary Search Button after filters
+        if st.button("🔍 Search Live Jobs", type="primary", use_container_width=True):
+            with st.spinner("Searching live jobs & matching to your resume..."):
+                profile = st.session_state.candidate_profile or {}
+                cand_level = (
+                    infer_candidate_level(profile.get("total_experience_years", 0) or 0, profile.get("primary_role", ""))
+                    if profile else None
+                )
+                is_worldwide = "worldwide" in search_loc.lower()
+                discovered = discover_jobs(
+                    search_query=search_query,
+                    location=search_loc,
+                    remote_only=is_worldwide,
+                    experience_level=search_exp,
+                    date_posted_filter=search_date,
+                    rapidapi_key=st.session_state.rapidapi_key,
+                    limit=35,
+                    candidate_skills=profile.get("technical_skills", []),
+                    target_titles=profile.get("target_titles", []),
+                    candidate_level=cand_level,
+                )
+                st.session_state.jobs_list = discovered
+                if profile:
+                    st.session_state.matched_jobs = {
+                        job["id"]: generate_heuristic_match(profile, job)
+                        for job in discovered
+                    }
+                    # Deep Groq AI scoring for top 5 matches when API key is active
+                    if st.session_state.groq_api_key and discovered:
+                        top_n = min(5, len(discovered))
+                        for job in discovered[:top_n]:
                             match_res = match_resume_to_job(
                                 api_key=st.session_state.groq_api_key,
-                                candidate_profile=st.session_state.candidate_profile,
+                                candidate_profile=profile,
                                 job_details=job,
                                 model=st.session_state.selected_model
                             )
-                            st.session_state.matched_jobs[job_id] = match_res.get("data", {})
-                            
-                        progress_bar.empty()
-                        st.toast("Matchmaking & Gap Analysis Complete!", icon="🎉")
+                            st.session_state.matched_jobs[job["id"]] = match_res.get("data", st.session_state.matched_jobs[job["id"]])
+                st.toast(f"Found {len(discovered)} live jobs for {search_loc}!", icon="🎯")
+                st.rerun()
         # Score Filter Bar
         if st.session_state.matched_jobs:
             sf_col1, sf_col2 = st.columns([1.5, 3])
