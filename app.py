@@ -12,7 +12,7 @@ from config import (
     GROQ_MODELS, DEFAULT_MODEL, SAMPLE_PROFILES,
     init_session_state
 )
-from services.resume_parser import parse_resume_file
+from services.resume_parser import parse_resume_file, extract_resume_local_fallback
 from services.groq_agent import (
     validate_groq_key,
     extract_resume_intelligence,
@@ -78,6 +78,16 @@ def main():
 
     # Initialize session state variables
     init_session_state()
+
+    # Optional Streamlit Cloud Secrets fallback so new users work with zero setup
+    if not st.session_state.groq_api_key:
+        try:
+            secret_key = st.secrets.get("GROQ_API_KEY", "")
+            if secret_key:
+                st.session_state.groq_api_key = secret_key
+                st.session_state.groq_key_valid = True
+        except Exception:
+            pass
 
     # Inject high-end commercial SaaS styles
     inject_custom_css()
@@ -198,39 +208,53 @@ def main():
 
         if uploaded_file is not None:
             if uploaded_file.name != st.session_state.resume_filename:
-                with st.spinner("Extracting document text..."):
+                with st.spinner("Reading resume & syncing live jobs..."):
                     parse_res = parse_resume_file(uploaded_file)
                     if parse_res["success"]:
                         st.session_state.resume_raw_text = parse_res["raw_text"]
                         st.session_state.resume_filename = parse_res["filename"]
-                        st.success(f"Ingested {parse_res['file_type']} ({parse_res['word_count']} words)")
+
+                        # Auto-extract with Groq LLM if key is active, else instant zero-key local extractor
+                        extracted_profile = None
+                        if st.session_state.groq_api_key:
+                            ext_res = extract_resume_intelligence(
+                                st.session_state.groq_api_key,
+                                st.session_state.resume_raw_text,
+                                model=st.session_state.selected_model
+                            )
+                            if ext_res["success"]:
+                                extracted_profile = ext_res["data"]
+                                if ext_res.get("model_used"):
+                                    st.session_state.selected_model = ext_res["model_used"]
+
+                        if extracted_profile is None:
+                            extracted_profile = extract_resume_local_fallback(st.session_state.resume_raw_text)
+
+                        st.session_state.candidate_profile = extracted_profile
+                        job_count = sync_live_jobs_for_profile(extracted_profile)
+                        st.toast(f"Resume ready & {job_count} live jobs matched!", icon="🚀")
+                        st.rerun()
                     else:
                         st.error(parse_res.get("error", "Error reading file."))
 
-        # Extract Intelligence button
-        if st.session_state.resume_raw_text and st.session_state.candidate_profile is None:
-            if st.button("🧠 Extract Intelligence with LLM", type="primary", use_container_width=True):
-                if not st.session_state.groq_api_key:
-                    st.error("Please enter your Groq API Key above to extract intelligence.")
-                else:
-                    with st.spinner(f"Extracting structured persona using {st.session_state.selected_model}..."):
-                        ext_res = extract_resume_intelligence(
-                            st.session_state.groq_api_key,
-                            st.session_state.resume_raw_text,
-                            model=st.session_state.selected_model
-                        )
-                        if ext_res["success"]:
-                            st.session_state.candidate_profile = ext_res["data"]
-                            if ext_res.get("model_used"):
-                                st.session_state.selected_model = ext_res["model_used"]
-                            job_count = sync_live_jobs_for_profile(st.session_state.candidate_profile)
-                            st.toast(
-                                f"Intelligence Extracted & {job_count} live jobs matched to your resume!",
-                                icon="🚀"
-                            )
-                            st.rerun()
-                        else:
-                            st.error(ext_res.get("error", "Extraction failed."))
+        # Optional upgrade to Deep LLM Extraction if user later adds a Groq key
+        if (
+            st.session_state.candidate_profile
+            and st.session_state.candidate_profile.get("extraction_mode") == "local_instant"
+            and st.session_state.groq_api_key
+        ):
+            if st.button("🧠 Upgrade Profile with Groq AI", use_container_width=True):
+                with st.spinner(f"Upgrading persona using {st.session_state.selected_model}..."):
+                    ext_res = extract_resume_intelligence(
+                        st.session_state.groq_api_key,
+                        st.session_state.resume_raw_text,
+                        model=st.session_state.selected_model
+                    )
+                    if ext_res["success"]:
+                        st.session_state.candidate_profile = ext_res["data"]
+                        job_count = sync_live_jobs_for_profile(st.session_state.candidate_profile)
+                        st.toast(f"Profile upgraded & {job_count} live jobs re-matched!", icon="🚀")
+                        st.rerun()
 
         # Live Persona Badge in Sidebar
         if st.session_state.candidate_profile:

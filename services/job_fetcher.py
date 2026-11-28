@@ -457,6 +457,8 @@ def fetch_from_lever_india(limit_per_company: int = 30) -> List[Dict[str, Any]]:
         ("paytm", "Paytm"),
         ("meesho", "Meesho"),
         ("cred", "CRED"),
+        ("zeta", "Zeta"),
+        ("hevo", "Hevo Data"),
     ]
     headers = {"User-Agent": "CareerPilot-AI-Agent/2.0 (JobMatcher Bot)"}
     standardized: List[Dict[str, Any]] = []
@@ -500,6 +502,67 @@ def fetch_from_lever_india(limit_per_company: int = 30) -> List[Dict[str, Any]]:
                     })
         except Exception as e:
             print(f"Lever {slug} fetch failed: {e}")
+        return out
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        for res in pool.map(lambda c: _fetch_one(c[0], c[1]), companies):
+            standardized.extend(res)
+
+    return standardized
+
+
+def fetch_from_greenhouse_india(limit_per_company: int = 25) -> List[Dict[str, Any]]:
+    """
+    Fetch live India openings from public Greenhouse ATS boards
+    (Druva, Observe.AI, Rubrik) across Bengaluru, Pune, Gurugram, Hyderabad.
+    Zero API key required.
+    """
+    companies = [
+        ("druva", "Druva"),
+        ("observeai", "Observe.AI"),
+        ("rubrik", "Rubrik"),
+    ]
+    india_locs = ("india", "bengaluru", "bangalore", "gurugram", "gurgaon", "pune", "hyderabad", "mumbai", "noida", "chennai", "delhi")
+    headers = {"User-Agent": "CareerPilot-AI-Agent/2.0 (JobMatcher Bot)"}
+    standardized: List[Dict[str, Any]] = []
+
+    def _fetch_one(slug: str, name: str) -> List[Dict[str, Any]]:
+        url = f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs"
+        out = []
+        try:
+            resp = requests.get(url, headers=headers, timeout=8)
+            if resp.status_code == 200:
+                items = resp.json().get("jobs", [])
+                for item in items:
+                    loc_name = (item.get("location") or {}).get("name", "")
+                    if not any(k in loc_name.lower() for k in india_locs):
+                        continue
+                    title = item.get("title", "Tech Role")
+                    pub_dt = parse_publication_datetime(item.get("updated_at"))
+                    time_ago_label, hours_ago = calculate_time_ago(pub_dt)
+                    exp_level = detect_experience_level(title, loc_name)
+                    out.append({
+                        "id": f"gh_{slug}_{item.get('id', random.randint(1000, 9999))}",
+                        "title": title,
+                        "company": name,
+                        "location": f"{loc_name} (India)" if "india" not in loc_name.lower() else loc_name,
+                        "is_remote": "remote" in loc_name.lower(),
+                        "job_type": "Full-time",
+                        "experience_level": exp_level,
+                        "posted_date": time_ago_label,
+                        "hours_ago": hours_ago,
+                        "salary": "Competitive / Disclosed in interview",
+                        "apply_url": item.get("absolute_url") or f"https://boards.greenhouse.io/{slug}",
+                        "description": f"{title} at {name} ({loc_name}). Apply directly on {name}'s official career portal.",
+                        "description_snippet": f"{title} at {name} — {loc_name}. Official career portal opening.",
+                        "tags": [name, "India", "Official Career Portal"],
+                        "company_logo": "",
+                        "source": f"{name} Official Board (India)"
+                    })
+                    if len(out) >= limit_per_company:
+                        break
+        except Exception as e:
+            print(f"Greenhouse {slug} fetch failed: {e}")
         return out
 
     with ThreadPoolExecutor(max_workers=3) as pool:
@@ -766,6 +829,7 @@ def discover_jobs(
         futures = []
         if is_india_search:
             futures.append(pool.submit(fetch_from_lever_india, 35))
+            futures.append(pool.submit(fetch_from_greenhouse_india, 25))
             futures.append(pool.submit(fetch_from_jobicy, search_query, 50, "india"))
             if rapidapi_key and ("RapidAPI" in source_preference or "All" in source_preference):
                 j_loc = "Gurugram, India" if ("gurugram" in loc_lower or "gurgaon" in loc_lower) else "India"
