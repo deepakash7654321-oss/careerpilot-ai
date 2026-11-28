@@ -580,19 +580,21 @@ def fetch_from_jsearch(
     date_posted: str = "week"
 ) -> List[Dict[str, Any]]:
     """
-    Fetch live jobs from RapidAPI JSearch endpoint if user provides a key.
-    Supports date_posted in {'today', '3days', 'week', 'month', 'all'}.
+    Fetch live jobs from RapidAPI JSearch v5 (/search-v2) if user provides a key.
+    Supports date_posted in {'today', '3days', 'week', 'month', 'all'} and country='in' for India.
     """
     if not rapidapi_key:
         return []
         
-    url = "https://jsearch.p.rapidapi.com/search"
-    search_term = f"{query} in {location}" if location and "worldwide" not in location.lower() else query
+    url = "https://jsearch.p.rapidapi.com/search-v2"
+    loc_low = (location or "").lower()
+    is_india = any(k in loc_low for k in ["india", "gurugram", "gurgaon", "bengaluru", "bangalore", "mumbai", "noida", "delhi"])
+    search_term = f"{query} in {location}" if location and "worldwide" not in loc_low else query
     querystring = {
         "query": search_term,
-        "page": "1",
         "num_pages": str(num_pages),
-        "date_posted": date_posted
+        "date_posted": date_posted,
+        "country": "in" if is_india else "us",
     }
     headers = {
         "X-RapidAPI-Key": rapidapi_key.strip(),
@@ -600,40 +602,41 @@ def fetch_from_jsearch(
     }
 
     try:
-        response = requests.get(url, headers=headers, params=querystring, timeout=10)
+        response = requests.get(url, headers=headers, params=querystring, timeout=20)
         if response.status_code == 200:
-            data = response.json()
-            raw_jobs = data.get("data", [])
+            payload = response.json().get("data", {})
+            raw_jobs = payload.get("jobs", []) if isinstance(payload, dict) else (payload if isinstance(payload, list) else [])
             
             standardized = []
             for item in raw_jobs:
-                desc = item.get("job_description", "")
+                desc = item.get("job_description") or ""
                 title = item.get("job_title", "Software Role")
                 exp_level = detect_experience_level(title, desc)
                 
-                pub_dt = parse_publication_datetime(item.get("job_posted_at_datetime_utc"))
+                pub_dt = parse_publication_datetime(item.get("job_posted_at_datetime_utc") or item.get("job_posted_at_timestamp"))
                 time_ago_label, hours_ago = calculate_time_ago(pub_dt)
+                publisher = item.get("job_publisher") or "Google Jobs"
                 
                 standardized.append({
                     "id": f"jsearch_{item.get('job_id', random.randint(1000, 9999))}",
                     "title": title,
                     "company": item.get("employer_name", "Tech Enterprise"),
-                    "location": f"{item.get('job_city', '')}, {item.get('job_country', '')}".strip(" ,") or "Worldwide (Remote)",
-                    "is_remote": item.get("job_is_remote", True),
-                    "job_type": item.get("job_employment_type", "FULLTIME").title(),
+                    "location": item.get("job_location") or f"{item.get('job_city', '')}, {item.get('job_country', '')}".strip(" ,") or ("India" if is_india else "Worldwide (Remote)"),
+                    "is_remote": item.get("job_is_remote", False),
+                    "job_type": item.get("job_employment_type", "Full-time"),
                     "experience_level": exp_level,
                     "posted_date": time_ago_label,
                     "hours_ago": hours_ago,
                     "salary": (
-                        f"${item.get('job_min_salary', '')} - ${item.get('job_max_salary', '')} {item.get('job_salary_currency', 'USD')}"
-                        if item.get("job_min_salary") else "Market competitive"
+                        item.get("job_salary_string")
+                        or (f"{item.get('job_min_salary', '')} - {item.get('job_max_salary', '')}" if item.get("job_min_salary") else "Market competitive")
                     ),
                     "apply_url": item.get("job_apply_link", "https://google.com/search?q=jobs"),
                     "description": desc,
                     "description_snippet": desc[:280] + ("..." if len(desc) > 280 else ""),
-                    "tags": [item.get("job_employment_type", "Full-time"), "JSearch Verified", "Last 24h"],
-                    "company_logo": item.get("employer_logo", ""),
-                    "source": "RapidAPI (JSearch)"
+                    "tags": [item.get("job_employment_type", "Full-time"), publisher, "JSearch Live"],
+                    "company_logo": item.get("employer_logo") or "",
+                    "source": f"RapidAPI (JSearch • {publisher})"
                 })
             return standardized
     except Exception as e:
