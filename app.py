@@ -34,6 +34,12 @@ from utils.ui_components import (
 )
 
 
+def is_key_limit_or_auth_error(err_msg: str) -> bool:
+    """Detect whether an LLM error indicates an exhausted, rate-limited, or expired API key."""
+    low = (err_msg or "").lower()
+    return any(k in low for k in ["429", "rate", "limit", "quota", "exhaust", "401", "auth", "invalid api", "expired"])
+
+
 def sync_live_jobs_for_profile(profile: dict) -> int:
     """Fetch and rank live internet jobs tailored to the candidate's resume profile,
     and immediately score them so every card shows instant resume-fit feedback."""
@@ -80,12 +86,13 @@ def main():
     init_session_state()
 
     # Optional Streamlit Cloud Secrets fallback so new users work with zero setup
-    if not st.session_state.groq_api_key:
+    if not st.session_state.groq_api_key and not st.session_state.get("shared_key_exhausted"):
         try:
             secret_key = st.secrets.get("GROQ_API_KEY", "")
             if secret_key:
                 st.session_state.groq_api_key = secret_key
                 st.session_state.groq_key_valid = True
+                st.session_state["using_shared_secret_key"] = True
         except Exception:
             pass
 
@@ -95,24 +102,38 @@ def main():
     # Render Hero Banner
     render_hero_banner()
 
+    if st.session_state.get("shared_key_exhausted"):
+        st.warning(
+            "⚠️ **Shared AI key limit reached or expired.** Live job search & local resume matching still work 100% free — "
+            "or paste your own free Groq API key from [console.groq.com/keys](https://console.groq.com/keys) in the sidebar for deep AI features."
+        )
+
     # ---------------------------------------------------------
     # SIDEBAR: BYOK Security, Model Config, Resume Ingestion
     # ---------------------------------------------------------
     with st.sidebar:
         st.markdown("### 🔑 BYOK Cloud Intelligence")
         
-        # Groq API Key Input
+        # Never expose shared secret key in the password box
+        display_key_val = "" if st.session_state.get("using_shared_secret_key") else st.session_state.groq_api_key
+        key_placeholder = (
+            "Shared AI active (or paste your own gsk_...)"
+            if st.session_state.get("using_shared_secret_key")
+            else "gsk_..."
+        )
         groq_key_input = st.text_input(
             "Groq API Key",
-            value=st.session_state.groq_api_key,
+            value=display_key_val,
             type="password",
-            placeholder="gsk_...",
+            placeholder=key_placeholder,
             help="Securely stored only in your browser session. Never written to disk."
         )
         
-        if groq_key_input != st.session_state.groq_api_key:
+        if groq_key_input and groq_key_input != st.session_state.groq_api_key:
             st.session_state.groq_api_key = groq_key_input
             st.session_state.groq_key_valid = False
+            st.session_state["using_shared_secret_key"] = False
+            st.session_state["shared_key_exhausted"] = False
 
         st.markdown(
             """<div style="font-size: 0.78rem; margin-top: -8px; margin-bottom: 8px;">
@@ -226,6 +247,11 @@ def main():
                                 extracted_profile = ext_res["data"]
                                 if ext_res.get("model_used"):
                                     st.session_state.selected_model = ext_res["model_used"]
+                            elif st.session_state.get("using_shared_secret_key") and is_key_limit_or_auth_error(ext_res.get("error", "")):
+                                st.session_state["shared_key_exhausted"] = True
+                                st.session_state["using_shared_secret_key"] = False
+                                st.session_state.groq_api_key = ""
+                                st.session_state.groq_key_valid = False
 
                         if extracted_profile is None:
                             extracted_profile = extract_resume_local_fallback(st.session_state.resume_raw_text)
@@ -469,6 +495,12 @@ def main():
                                 job_details=job,
                                 model=st.session_state.selected_model
                             )
+                            if not match_res.get("success") and st.session_state.get("using_shared_secret_key") and is_key_limit_or_auth_error(match_res.get("error", "")):
+                                st.session_state["shared_key_exhausted"] = True
+                                st.session_state["using_shared_secret_key"] = False
+                                st.session_state.groq_api_key = ""
+                                st.session_state.groq_key_valid = False
+                                break
                             st.session_state.matched_jobs[job["id"]] = match_res.get("data", st.session_state.matched_jobs[job["id"]])
                 st.toast(f"Found {len(discovered)} live jobs for {search_loc}!", icon="🎯")
                 st.rerun()
@@ -763,8 +795,15 @@ def main():
                             channel=channel,
                             model=st.session_state.selected_model
                         )
-                        st.session_state["active_pitch"] = pitch_text
-                        st.toast("Pitch Generated!", icon="✍️")
+                        if pitch_text.startswith("Could not generate pitch:") and st.session_state.get("using_shared_secret_key") and is_key_limit_or_auth_error(pitch_text):
+                            st.session_state["shared_key_exhausted"] = True
+                            st.session_state["using_shared_secret_key"] = False
+                            st.session_state.groq_api_key = ""
+                            st.session_state.groq_key_valid = False
+                            st.warning("⚠️ Shared AI key limit reached or expired! Please paste your own free Groq API key from console.groq.com/keys in the sidebar.")
+                        else:
+                            st.session_state["active_pitch"] = pitch_text
+                            st.toast("Pitch Generated!", icon="✍️")
 
             if "active_pitch" in st.session_state and st.session_state["active_pitch"]:
                 st.markdown("<div style='height: 12px;'></div>", unsafe_allow_html=True)
