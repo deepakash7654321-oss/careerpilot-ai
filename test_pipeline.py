@@ -7,7 +7,12 @@ if hasattr(sys.stdout, "reconfigure"):
 from config import SAMPLE_PROFILES, GROQ_MODELS
 from services.resume_parser import clean_extracted_text, parse_resume_file
 from services.job_fetcher import discover_jobs, get_curated_fallback_jobs
-from services.groq_agent import validate_groq_key, generate_heuristic_match
+from services.groq_agent import (
+    validate_groq_key,
+    generate_heuristic_match,
+    tailor_resume_for_job,
+    evaluate_mock_answer,
+)
 from utils.ui_components import render_match_score_badge, render_skill_pills, create_radar_chart, create_score_gauge
 import io
 
@@ -68,6 +73,21 @@ def test_heuristic_matchmaker():
     assert "skill_gaps" in match
     assert "tailored_outreach_pitch" in match
     print(f"✓ Matchmaker passed. Sample score: {match['match_score']}%, fit reasons: {len(match['fit_reasons'])}")
+
+    tailored = tailor_resume_for_job("", profile, job, match_data=match)
+    assert "tailored_summary" in tailored and tailored["tailored_summary"]
+    assert len(tailored.get("tailored_bullets", [])) > 0
+    print("✓ Resume tailoring fallback passed.")
+
+    mock_fb = evaluate_mock_answer(
+        "",
+        "Walk me through a project where you scaled an API.",
+        "I built a FastAPI backend with Redis caching that reduced p95 latency by 40 percent.",
+        job,
+    )
+    assert 1 <= mock_fb.get("score", 0) <= 10
+    assert len(mock_fb.get("improvements", [])) > 0
+    print("✓ Mock interview evaluator fallback passed.")
 
 
 def test_ui_components():

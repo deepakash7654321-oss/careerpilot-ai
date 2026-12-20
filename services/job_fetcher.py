@@ -483,7 +483,7 @@ def fetch_from_lever_india(limit_per_company: int = 30) -> List[Dict[str, Any]]:
                     tags = [t for t in [cats.get("department"), cats.get("team"), "India"] if t]
 
                     out.append({
-                        "id": f"lever_{slug}_{item.get('id', random.randint(1000, 9999))}",
+                        "id": f"lever_{slug}_{item.get('id') or random.randint(1000, 9999)}",
                         "title": title,
                         "company": name,
                         "location": f"{loc} (India)",
@@ -618,7 +618,7 @@ def fetch_from_jsearch(
                 publisher = item.get("job_publisher") or "Google Jobs"
                 
                 standardized.append({
-                    "id": f"jsearch_{item.get('job_id', random.randint(1000, 9999))}",
+                    "id": f"jsearch_{item.get('job_id') or random.randint(1000, 9999)}",
                     "title": title,
                     "company": item.get("employer_name", "Tech Enterprise"),
                     "location": item.get("job_location") or f"{item.get('job_city', '')}, {item.get('job_country', '')}".strip(" ,") or ("India" if is_india else "Worldwide (Remote)"),
@@ -921,57 +921,55 @@ def discover_jobs(
     elif "7" in date_posted_filter:
         max_hours = 168.0
 
-    for job in deduped:
-        # Date Filter
-        hours = job.get("hours_ago", 24.0)
-        if max_hours is not None and hours > max_hours:
-            continue
+    def _apply_filters(jobs: List[Dict[str, Any]], enforce_date: bool = True) -> List[Dict[str, Any]]:
+        out = []
+        for job in jobs:
+            hours = job.get("hours_ago", 24.0)
+            if enforce_date and max_hours is not None and hours > max_hours:
+                continue
 
-        # Strict Location Filter: India shows ONLY India/APAC jobs; Worldwide shows global jobs
-        job_loc = job.get("location", "").lower()
-        if is_india_search:
-            specific_cities = [
-                c for c in ("gurugram", "gurgaon", "noida", "delhi", "ncr", "bengaluru", "bangalore", "mumbai", "hyderabad", "pune", "chennai")
-                if c in loc_lower
-            ]
-            if specific_cities:
-                city_aliases = set(specific_cities)
-                if "gurugram" in city_aliases or "gurgaon" in city_aliases:
-                    city_aliases.update({"gurugram", "gurgaon", "delhi", "ncr", "noida"})
-                if "bengaluru" in city_aliases or "bangalore" in city_aliases:
-                    city_aliases.update({"bengaluru", "bangalore"})
-                if not any(c in job_loc for c in city_aliases):
+            # Strict Location Filter: India shows ONLY India/APAC jobs; Worldwide shows global jobs
+            job_loc = job.get("location", "").lower()
+            if is_india_search:
+                specific_cities = [
+                    c for c in ("gurugram", "gurgaon", "noida", "delhi", "ncr", "bengaluru", "bangalore", "mumbai", "hyderabad", "pune", "chennai")
+                    if c in loc_lower
+                ]
+                if specific_cities:
+                    city_aliases = set(specific_cities)
+                    if "gurugram" in city_aliases or "gurgaon" in city_aliases:
+                        city_aliases.update({"gurugram", "gurgaon", "delhi", "ncr", "noida"})
+                    if "bengaluru" in city_aliases or "bangalore" in city_aliases:
+                        city_aliases.update({"bengaluru", "bangalore"})
+                    if not any(c in job_loc for c in city_aliases):
+                        continue
+                else:
+                    if not any(tok in job_loc for tok in india_tokens | {"apac"}):
+                        continue
+            elif not is_worldwide_search:
+                if loc_lower not in job_loc and not any(k in job_loc for k in ["worldwide", "anywhere", "global"]):
                     continue
-            else:
-                if not any(tok in job_loc for tok in india_tokens | {"apac"}):
+
+            # Remote Filter (for Worldwide searches)
+            if remote_only and not is_india_search and not job.get("is_remote", False):
+                if "remote" not in job_loc:
                     continue
-        elif not is_worldwide_search:
-            if loc_lower not in job_loc and not any(k in job_loc for k in ["worldwide", "anywhere", "global"]):
-                continue
 
-        # Remote Filter (for Worldwide searches, or India only if explicitly requested and enough remote India jobs exist)
-        if remote_only and not is_india_search and not job.get("is_remote", False):
-            if "remote" not in job_loc:
-                continue
+            # Experience Level Filter
+            if experience_level and experience_level != "Any":
+                job_exp = job.get("experience_level", "")
+                if experience_level.lower() not in job_exp.lower():
+                    continue
 
-        # Experience Level Filter
-        if experience_level and experience_level != "Any":
-            job_exp = job.get("experience_level", "")
-            if experience_level.lower() not in job_exp.lower():
-                continue
+            out.append(job)
+        return out
 
-        filtered.append(job)
+    filtered = _apply_filters(deduped, enforce_date=True)
 
-    # If date filter was too strict and returned fewer than 8 jobs, gracefully expand within location scope
-    if len(filtered) < 8:
-        if is_india_search:
-            india_only = [
-                j for j in deduped
-                if any(tok in j.get("location", "").lower() for tok in india_tokens | {"apac"})
-            ]
-            filtered = india_only if india_only else deduped
-        else:
-            filtered = deduped
+    # If strict date window returned fewer than 8 jobs, relax ONLY the date window
+    # while keeping location, remote, and experience filters intact.
+    if len(filtered) < 8 and max_hours is not None:
+        filtered = _apply_filters(deduped, enforce_date=False)
 
     # Drop unrelated / off-domain jobs when enough relevant matches exist
     relevant_strong = [j for j in filtered if j.get("relevance_score", 0) >= 25]

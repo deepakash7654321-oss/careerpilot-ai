@@ -252,14 +252,14 @@ def init_session_state():
         "matched_jobs": {},  # job_id -> match analysis dict
         "job_statuses": {},  # job_id -> Saved / Applied / Interviewing
         "interview_prep": {},  # job_id -> prep dict
-        "is_matching": False,
+        "active_pitches": {},  # job_id -> generated outreach text
+        "tailored_resumes": {},  # job_id -> tailored resume bullets/summary
+        "mock_feedback": {},  # prep_key -> mock interview evaluation
         "search_query": "Full Stack Engineer",
         "search_location": "Worldwide / Anywhere",
         "search_date_posted": "Last 7 Days",
         "search_remote_only": True,
-        "search_experience_level": "Any",
-        "search_source": "All Online Global Feeds",
-        "active_tab": 0
+        "search_experience_level": "Any"
     }
     for key, val in defaults.items():
         if key not in st.session_state:

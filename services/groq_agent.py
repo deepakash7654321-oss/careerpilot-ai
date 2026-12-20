@@ -8,7 +8,7 @@ import json
 import time
 from typing import Dict, Any, Tuple, List, Optional
 import groq
-from config import DEFAULT_MODEL, GROQ_MODELS
+from config import DEFAULT_MODEL, GROQ_MODELS, SCORE_HIGH_THRESHOLD, SCORE_MODERATE_THRESHOLD
 
 
 def get_groq_client(api_key: str) -> groq.Groq:
@@ -147,6 +147,7 @@ def call_groq_chat_completion(
         candidates = list(GROQ_MODELS.keys())
 
     last_error = None
+    rate_limit_hits = 0
     for model_name in candidates:
         # Try first with requested response_format
         for use_format in [response_format, None]:
@@ -167,6 +168,16 @@ def call_groq_chat_completion(
                 break
             except Exception as e:
                 err_str = str(e).lower()
+                # Fail fast on auth errors or oversized payloads — retrying 10+ models won't help
+                if any(k in err_str for k in ["401", "403", "invalid api", "unauthorized", "authentication", "413", "too large"]):
+                    raise e
+                # On rate/quota limits, allow at most 1 fallback model before raising
+                if any(k in err_str for k in ["429", "rate_limit", "rate limit", "quota"]):
+                    rate_limit_hits += 1
+                    last_error = e
+                    if rate_limit_hits >= 2:
+                        raise e
+                    break
                 # Check for model not found / deprecated
                 if "model_not_found" in err_str or "does not exist" in err_str or "404" in err_str:
                     break
@@ -226,12 +237,12 @@ Guidelines:
             client=client,
             messages=[
                 {"role": "system", "content": system_prompt},
-                {"role": "user", "content": f"Extract structured profile intelligence from this resume:\n\n{resume_text[:12000]}"}
+                {"role": "user", "content": f"Extract structured profile intelligence from this resume:\n\n{resume_text[:8000]}"}
             ],
             requested_model=model,
             response_format={"type": "json_object"},
             temperature=0.1,
-            max_tokens=2500
+            max_tokens=1500
         )
         
         content = response.choices[0].message.content
@@ -398,7 +409,7 @@ def generate_heuristic_match(candidate_profile: Dict[str, Any], job_details: Dic
     overlap_count = len(matched)
     
     calculated_score = min(92, max(25, 28 + overlap_count * 7))
-    category = "High" if calculated_score >= 75 else ("Moderate" if calculated_score >= 50 else "Low")
+    category = "High" if calculated_score >= SCORE_HIGH_THRESHOLD else ("Moderate" if calculated_score >= SCORE_MODERATE_THRESHOLD else "Low")
     role_label = candidate_profile.get("primary_role") or "target domain"
     
     return {
@@ -570,6 +581,140 @@ Job Description: {job_details.get('description', '')[:1500]}"""
             requested_model=model,
             temperature=0.25,
             max_tokens=1100
+        )
+        parsed = extract_json_from_text(response.choices[0].message.content)
+        for k, v in fallback.items():
+            parsed.setdefault(k, v)
+        return parsed
+    except Exception:
+        return fallback
+
+
+def tailor_resume_for_job(
+    api_key: str,
+    candidate_profile: Dict[str, Any],
+    job_details: Dict[str, Any],
+    match_data: Optional[Dict[str, Any]] = None,
+    model: str = DEFAULT_MODEL
+) -> Dict[str, Any]:
+    """
+    Generate an ATS-tailored professional summary, rewritten impact bullets,
+    and priority keywords for a specific job opening. Falls back gracefully without an API key.
+    """
+    role = job_details.get("title", "Target Role")
+    company = job_details.get("company", "Target Company")
+    skills = candidate_profile.get("technical_skills", [])[:10]
+    ats_kw = (match_data or {}).get("ats_keywords") or skills[:6]
+
+    fallback = {
+        "tailored_summary": (
+            f"{candidate_profile.get('primary_role', 'Software Engineer')} with "
+            f"{candidate_profile.get('total_experience_years', 0)} years of hands-on experience in "
+            f"{', '.join(skills[:5]) if skills else 'modern software engineering'}. "
+            f"Focused on delivering high-impact solutions aligned with {company}'s {role} requirements."
+        ),
+        "tailored_bullets": [
+            f"Architected and shipped production features using {', '.join(skills[:3]) if skills else 'core stack'}, improving system reliability and delivery speed.",
+            f"Collaborated across engineering and product teams to integrate {', '.join(ats_kw[:3]) if ats_kw else 'scalable APIs'} with automated testing.",
+            *(candidate_profile.get("notable_achievements", [])[:2])
+        ][:4],
+        "priority_keywords": ats_kw[:8]
+    }
+
+    if not api_key or not api_key.strip():
+        return fallback
+
+    try:
+        client = get_groq_client(api_key)
+        system_prompt = """You are an Executive ATS Resume Writer.
+Return ONLY valid JSON with these exact keys:
+{
+  "tailored_summary": "2-3 sentence ATS-optimized summary tailored to the target job without fabricating experience",
+  "tailored_bullets": ["4 strong action-verb + metric-oriented resume bullet points aligned to the JD"],
+  "priority_keywords": ["6-8 exact ATS keywords from the JD to include"]
+}"""
+        user_prompt = f"""Candidate Role: {candidate_profile.get('primary_role')}
+Skills: {', '.join(skills)}
+Current Summary: {candidate_profile.get('summary', '')}
+Achievements: {'; '.join(candidate_profile.get('notable_achievements', [])[:3])}
+Recommended ATS Keywords: {', '.join(ats_kw)}
+
+Target Job: {role} at {company}
+Job Description: {job_details.get('description', '')[:1600]}"""
+
+        response, _ = call_groq_chat_completion(
+            client=client,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt}
+            ],
+            requested_model=model,
+            temperature=0.25,
+            max_tokens=900
+        )
+        parsed = extract_json_from_text(response.choices[0].message.content)
+        for k, v in fallback.items():
+            parsed.setdefault(k, v)
+        return parsed
+    except Exception:
+        return fallback
+
+
+def evaluate_mock_answer(
+    api_key: str,
+    question: str,
+    user_answer: str,
+    job_details: Dict[str, Any],
+    model: str = DEFAULT_MODEL
+) -> Dict[str, Any]:
+    """
+    Evaluate a candidate's practice interview answer and return a 0-10 score,
+    strengths, improvements, and an example stronger response.
+    """
+    word_count = len((user_answer or "").split())
+    heuristic_score = min(9, max(3, 3 + word_count // 18))
+    fallback = {
+        "score": heuristic_score,
+        "strengths": [
+            "Clear attempt to address the prompt directly.",
+            "Provided relevant context" if word_count >= 25 else "Concise response"
+        ],
+        "improvements": [
+            "Use the STAR structure (Situation, Task, Action, Result) with concrete metrics.",
+            f"Tie your outcome directly to {job_details.get('title', 'the target role')} responsibilities."
+        ],
+        "sample_strong_answer": (
+            "Start with the specific problem and scale, explain the exact technical trade-off you owned, "
+            "and close with a measurable result (e.g., latency reduced by 35% or deployment time cut in half)."
+        )
+    }
+
+    if not api_key or not api_key.strip() or not (user_answer or "").strip():
+        return fallback
+
+    try:
+        client = get_groq_client(api_key)
+        system_prompt = """You are a Senior Technical Interviewer.
+Evaluate the candidate's answer and return ONLY valid JSON:
+{
+  "score": <integer 1-10>,
+  "strengths": ["1-2 concise strengths"],
+  "improvements": ["2 actionable improvements"],
+  "sample_strong_answer": "A crisp, realistic 3-4 sentence model answer"
+}"""
+        user_prompt = f"""Target Role: {job_details.get('title')} at {job_details.get('company')}
+Question: {question}
+Candidate's Answer: {user_answer[:1500]}"""
+
+        response, _ = call_groq_chat_completion(
+            client=client,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt}
+            ],
+            requested_model=model,
+            temperature=0.2,
+            max_tokens=700
         )
         parsed = extract_json_from_text(response.choices[0].message.content)
         for k, v in fallback.items():

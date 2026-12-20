@@ -3,15 +3,15 @@ CareerPilot AI – Autonomous Job Matcher & Resume Intelligence Agent
 Main Streamlit Application.
 """
 import streamlit as st
-import json
 import threading
 import requests
-import pandas as pd
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 
 from config import (
     APP_TITLE, APP_SUBTITLE, APP_VERSION,
     GROQ_MODELS, DEFAULT_MODEL, SAMPLE_PROFILES,
+    SCORE_HIGH_THRESHOLD, SCORE_MODERATE_THRESHOLD,
     init_session_state
 )
 from services.resume_parser import parse_resume_file, extract_resume_local_fallback
@@ -21,7 +21,9 @@ from services.groq_agent import (
     match_resume_to_job,
     generate_custom_pitch,
     generate_heuristic_match,
-    generate_interview_prep
+    generate_interview_prep,
+    tailor_resume_for_job,
+    evaluate_mock_answer
 )
 from services.job_fetcher import discover_jobs, infer_candidate_level
 from utils.ui_components import (
@@ -30,7 +32,6 @@ from utils.ui_components import (
     render_persona_badge,
     render_match_score_badge,
     render_skill_pills,
-    create_score_gauge,
     create_radar_chart,
     create_missing_skills_chart
 )
@@ -69,6 +70,45 @@ def is_key_limit_or_auth_error(err_msg: str) -> bool:
     return any(k in low for k in ["429", "rate", "limit", "quota", "exhaust", "401", "auth", "invalid api", "expired"])
 
 
+def handle_shared_key_exhaustion(err_msg: str) -> bool:
+    """Clear the shared secret key if it hit rate/auth limits. Returns True if cleared."""
+    if st.session_state.get("using_shared_secret_key") and is_key_limit_or_auth_error(err_msg):
+        st.session_state["shared_key_exhausted"] = True
+        st.session_state["using_shared_secret_key"] = False
+        st.session_state.groq_api_key = ""
+        st.session_state.groq_key_valid = False
+        return True
+    return False
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def cached_discover_jobs(
+    search_query: str,
+    location: str,
+    remote_only: bool,
+    experience_level: str,
+    date_posted_filter: str,
+    rapidapi_key: str,
+    limit: int,
+    candidate_skills: tuple,
+    target_titles: tuple,
+    candidate_level: str,
+) -> list:
+    """Cache live job board responses for 10 minutes to speed up repeat searches."""
+    return discover_jobs(
+        search_query=search_query,
+        location=location,
+        remote_only=remote_only,
+        experience_level=experience_level,
+        date_posted_filter=date_posted_filter,
+        rapidapi_key=rapidapi_key,
+        limit=limit,
+        candidate_skills=list(candidate_skills),
+        target_titles=list(target_titles),
+        candidate_level=candidate_level or None,
+    )
+
+
 def sync_live_jobs_for_profile(profile: dict) -> int:
     """Fetch and rank live internet jobs tailored to the candidate's resume profile,
     and immediately score them so every card shows instant resume-fit feedback."""
@@ -83,7 +123,7 @@ def sync_live_jobs_for_profile(profile: dict) -> int:
         profile.get("total_experience_years", 0) or 0,
         profile.get("primary_role", "")
     )
-    discovered = discover_jobs(
+    discovered = cached_discover_jobs(
         search_query=role_query,
         location=st.session_state.get("search_location", "Worldwide / Anywhere"),
         remote_only=st.session_state.get("search_remote_only", True),
@@ -91,9 +131,9 @@ def sync_live_jobs_for_profile(profile: dict) -> int:
         date_posted_filter=st.session_state.get("search_date_posted", "Last 7 Days"),
         rapidapi_key=st.session_state.get("rapidapi_key", ""),
         limit=35,
-        candidate_skills=profile.get("technical_skills", []),
-        target_titles=profile.get("target_titles", []),
-        candidate_level=cand_level,
+        candidate_skills=tuple(profile.get("technical_skills", [])),
+        target_titles=tuple(profile.get("target_titles", [])),
+        candidate_level=cand_level or "",
     )
     st.session_state.jobs_list = discovered
     st.session_state.matched_jobs = {
@@ -289,11 +329,9 @@ def main():
                                 extracted_profile = ext_res["data"]
                                 if ext_res.get("model_used"):
                                     st.session_state.selected_model = ext_res["model_used"]
-                            elif st.session_state.get("using_shared_secret_key") and is_key_limit_or_auth_error(ext_res.get("error", "")):
-                                st.session_state["shared_key_exhausted"] = True
-                                st.session_state["using_shared_secret_key"] = False
-                                st.session_state.groq_api_key = ""
-                                st.session_state.groq_key_valid = False
+                            else:
+                                if not handle_shared_key_exhaustion(ext_res.get("error", "")):
+                                    st.toast("Groq AI unavailable — used instant local resume parser.", icon="⚡")
 
                         if extracted_profile is None:
                             extracted_profile = extract_resume_local_fallback(st.session_state.resume_raw_text)
@@ -511,7 +549,7 @@ def main():
                     if profile else None
                 )
                 is_worldwide = "worldwide" in search_loc.lower()
-                discovered = discover_jobs(
+                discovered = cached_discover_jobs(
                     search_query=search_query,
                     location=search_loc,
                     remote_only=is_worldwide,
@@ -519,9 +557,9 @@ def main():
                     date_posted_filter=search_date,
                     rapidapi_key=st.session_state.rapidapi_key,
                     limit=35,
-                    candidate_skills=profile.get("technical_skills", []),
-                    target_titles=profile.get("target_titles", []),
-                    candidate_level=cand_level,
+                    candidate_skills=tuple(profile.get("technical_skills", [])),
+                    target_titles=tuple(profile.get("target_titles", [])),
+                    candidate_level=cand_level or "",
                 )
                 st.session_state.jobs_list = discovered
                 if profile:
@@ -529,53 +567,72 @@ def main():
                         job["id"]: generate_heuristic_match(profile, job)
                         for job in discovered
                     }
-                    # Deep Groq AI scoring for top 5 matches when API key is active
+                    # Parallel Deep Groq AI scoring for top 5 matches when API key is active
                     if st.session_state.groq_api_key and discovered:
-                        top_n = min(5, len(discovered))
-                        for job in discovered[:top_n]:
-                            match_res = match_resume_to_job(
-                                api_key=st.session_state.groq_api_key,
+                        top_jobs = discovered[:min(5, len(discovered))]
+                        api_k = st.session_state.groq_api_key
+                        sel_model = st.session_state.selected_model
+
+                        def _score_one(job_item):
+                            return job_item["id"], match_resume_to_job(
+                                api_key=api_k,
                                 candidate_profile=profile,
-                                job_details=job,
-                                model=st.session_state.selected_model
+                                job_details=job_item,
+                                model=sel_model
                             )
-                            if not match_res.get("success") and st.session_state.get("using_shared_secret_key") and is_key_limit_or_auth_error(match_res.get("error", "")):
-                                st.session_state["shared_key_exhausted"] = True
-                                st.session_state["using_shared_secret_key"] = False
-                                st.session_state.groq_api_key = ""
-                                st.session_state.groq_key_valid = False
-                                break
-                            st.session_state.matched_jobs[job["id"]] = match_res.get("data", st.session_state.matched_jobs[job["id"]])
+
+                        with ThreadPoolExecutor(max_workers=5) as pool:
+                            for j_id, match_res in pool.map(_score_one, top_jobs):
+                                if not match_res.get("success") and handle_shared_key_exhaustion(match_res.get("error", "")):
+                                    continue
+                                st.session_state.matched_jobs[j_id] = match_res.get("data", st.session_state.matched_jobs[j_id])
                 track_event("job_searched", "worldwide" if is_worldwide else "india")
                 st.toast(f"Found {len(discovered)} live jobs for {search_loc}!", icon="🎯")
                 st.rerun()
-        # Score Filter Bar
-        if st.session_state.matched_jobs:
-            sf_col1, sf_col2 = st.columns([1.5, 3])
-            with sf_col1:
-                score_filter = st.selectbox("🎯 Filter by AI Match", ["All Postings", "High Matches (>=75%)", "Moderate Matches (>=50%)"], index=0)
-        else:
-            score_filter = "All Postings"
+        # Score, Sort & Status Filter Bar
+        sf_col1, sf_col2, sf_col3 = st.columns([1.4, 1.3, 1.3])
+        with sf_col1:
+            if st.session_state.matched_jobs:
+                score_filter = st.selectbox(
+                    "🎯 Filter by AI Match",
+                    ["All Postings", f"High Matches (>={SCORE_HIGH_THRESHOLD}%)", f"Moderate Matches (>={SCORE_MODERATE_THRESHOLD}%)"],
+                    index=0
+                )
+            else:
+                score_filter = "All Postings"
+        with sf_col2:
+            sort_by = st.selectbox("↕️ Sort Jobs By", ["AI Match Score", "Newest First", "Query Relevance"], index=0)
+        with sf_col3:
+            status_filter = st.selectbox("📌 Tracker Status", ["All Statuses", "⭐ Saved", "✅ Applied", "🎤 Interviewing"], index=0)
 
         st.markdown("<div style='height: 10px;'></div>", unsafe_allow_html=True)
 
         # Check if jobs exist
         if not st.session_state.jobs_list:
-            st.info("💡 Click **'🚀 Discover Live Jobs'** above to search live opportunities matching your profile.")
+            st.info("💡 Click **'🔍 Search Live Jobs'** above to search live opportunities matching your profile.")
         else:
-            # Sort jobs: if matched, sort descending by score
             display_jobs = list(st.session_state.jobs_list)
-            if st.session_state.matched_jobs:
+
+            # Apply score filter
+            if score_filter.startswith("High Matches"):
+                display_jobs = [j for j in display_jobs if st.session_state.matched_jobs.get(j["id"], {}).get("match_score", 0) >= SCORE_HIGH_THRESHOLD]
+            elif score_filter.startswith("Moderate Matches"):
+                display_jobs = [j for j in display_jobs if st.session_state.matched_jobs.get(j["id"], {}).get("match_score", 0) >= SCORE_MODERATE_THRESHOLD]
+
+            # Apply tracker status filter
+            if status_filter != "All Statuses":
+                display_jobs = [j for j in display_jobs if st.session_state.job_statuses.get(j["id"]) == status_filter]
+
+            # Apply sort
+            if sort_by == "Newest First":
+                display_jobs.sort(key=lambda j: j.get("hours_ago", 999.0))
+            elif sort_by == "Query Relevance":
+                display_jobs.sort(key=lambda j: j.get("relevance_score", 0), reverse=True)
+            elif st.session_state.matched_jobs:
                 display_jobs.sort(
                     key=lambda j: st.session_state.matched_jobs.get(j["id"], {}).get("match_score", 0),
                     reverse=True
                 )
-
-            # Apply score filter
-            if score_filter == "High Matches (>=75%)":
-                display_jobs = [j for j in display_jobs if st.session_state.matched_jobs.get(j["id"], {}).get("match_score", 0) >= 75]
-            elif score_filter == "Moderate Matches (>=50%)":
-                display_jobs = [j for j in display_jobs if st.session_state.matched_jobs.get(j["id"], {}).get("match_score", 0) >= 50]
 
             saved_cnt = sum(1 for v in st.session_state.job_statuses.values() if v == "⭐ Saved")
             applied_cnt = sum(1 for v in st.session_state.job_statuses.values() if v == "✅ Applied")
@@ -590,9 +647,7 @@ def main():
                 job_id = job["id"]
                 match_data = st.session_state.matched_jobs.get(job_id)
 
-                with st.container():
-                    st.markdown('<div class="glass-card">', unsafe_allow_html=True)
-                    
+                with st.container(border=True):
                     # Top Row: Title, Company, Match Score Badge
                     card_c1, card_c2 = st.columns([3, 1.2])
                     with card_c1:
@@ -663,24 +718,53 @@ def main():
                                 st.markdown(render_skill_pills(ats_kw, "ats"), unsafe_allow_html=True)
 
                     # Action buttons in bottom row
-                    bcol1, bcol2, bcol3, bcol4 = st.columns([1.4, 1.4, 1.1, 1.1])
+                    bcol1, bcol2, bcol3, bcol4, bcol5 = st.columns([1.2, 1.2, 1.1, 1.0, 1.0])
                     with bcol1:
                         if job.get("apply_url"):
-                            st.link_button("🔗 View & Apply to Role", job["apply_url"], use_container_width=True)
+                            st.link_button("🔗 View & Apply", job["apply_url"], use_container_width=True)
                     with bcol2:
-                        with st.popover("✉️ View Tailored Pitch", use_container_width=True):
+                        with st.popover("✉️ Tailored Pitch", use_container_width=True):
                             if match_data and match_data.get("tailored_outreach_pitch"):
                                 pitch = match_data["tailored_outreach_pitch"]
                                 st.markdown("##### 🚀 1-Click Hiring Manager Pitch")
-                                st.text_area("Copy Message:", value=pitch, height=140)
+                                st.text_area("Copy Message:", value=pitch, height=140, key=f"pitch_pop_{job_id}")
                                 st.caption("Tailored specifically for this opening using your resume highlights.")
                             else:
-                                st.info("Run AI Matchmaking first to generate a customized outreach pitch.")
+                                st.info("Upload a resume or load a persona to generate a customized outreach pitch.")
                     with bcol3:
-                        with st.popover("📄 Full Job Spec", use_container_width=True):
+                        with st.popover("✨ Tailor Resume", use_container_width=True):
+                            if not st.session_state.candidate_profile:
+                                st.info("Upload a resume or load a sample profile first.")
+                            else:
+                                if st.button("⚡ Generate Tailored Bullets", key=f"tailor_btn_{job_id}", use_container_width=True):
+                                    with st.spinner("Tailoring resume bullets to this JD..."):
+                                        t_res = tailor_resume_for_job(
+                                            api_key=st.session_state.groq_api_key,
+                                            candidate_profile=st.session_state.candidate_profile,
+                                            job_details=job,
+                                            match_data=match_data,
+                                            model=st.session_state.selected_model
+                                        )
+                                        st.session_state.tailored_resumes[job_id] = t_res
+                                tailored = st.session_state.tailored_resumes.get(job_id)
+                                if tailored:
+                                    st.markdown("**Tailored Summary**")
+                                    st.info(tailored.get("tailored_summary", ""))
+                                    st.markdown("**ATS-Aligned Impact Bullets**")
+                                    bullets_md = "\n".join(f"- {b}" for b in tailored.get("tailored_bullets", []))
+                                    st.markdown(bullets_md)
+                                    st.download_button(
+                                        "📥 Download (.md)",
+                                        data=f"# Tailored Resume — {job['title']} @ {job['company']}\n\n## Summary\n{tailored.get('tailored_summary', '')}\n\n## Key Bullets\n{bullets_md}\n\n## Priority Keywords\n{', '.join(tailored.get('priority_keywords', []))}\n",
+                                        file_name=f"tailored_{job['company'].lower().replace(' ', '_')}.md",
+                                        mime="text/markdown",
+                                        key=f"dl_tailor_{job_id}"
+                                    )
+                    with bcol4:
+                        with st.popover("📄 Full Spec", use_container_width=True):
                             st.markdown(f"### {job['title']} at {job['company']}")
                             st.markdown(job.get("description", "No extended description provided."))
-                    with bcol4:
+                    with bcol5:
                         status_opts = ["New", "⭐ Saved", "✅ Applied", "🎤 Interviewing"]
                         curr_status = st.session_state.job_statuses.get(job_id, "New")
                         new_status = st.selectbox(
@@ -697,9 +781,6 @@ def main():
                                 st.session_state.job_statuses[job_id] = new_status
                             st.rerun()
 
-                    st.markdown('</div>', unsafe_allow_html=True)
-                    st.markdown("<div style='height: 10px;'></div>", unsafe_allow_html=True)
-
     # =========================================================
     # TAB 3: ATS ANALYTICS & GAP RADAR
     # =========================================================
@@ -707,12 +788,12 @@ def main():
         st.markdown("### 📊 Market Alignment & ATS Optimization Intelligence")
         
         if not st.session_state.matched_jobs:
-            st.info("💡 Run **'AI Matchmaking & Gap Analysis'** in Tab 2 to unlock interactive market radar and ATS keyword optimization analytics.")
+            st.info("💡 Upload a resume or search jobs in **Tab 2** to unlock interactive market radar and ATS keyword optimization analytics.")
         else:
             scores = [m.get("match_score", 0) for m in st.session_state.matched_jobs.values()]
             avg_score = round(sum(scores) / len(scores), 1) if scores else 0
-            high_count = sum(1 for s in scores if s >= 75)
-            mod_count = sum(1 for s in scores if 50 <= s < 75)
+            high_count = sum(1 for s in scores if s >= SCORE_HIGH_THRESHOLD)
+            mod_count = sum(1 for s in scores if SCORE_MODERATE_THRESHOLD <= s < SCORE_HIGH_THRESHOLD)
 
             # Metrics Row
             mcol1, mcol2, mcol3, mcol4 = st.columns(4)
@@ -840,21 +921,23 @@ def main():
                             channel=channel,
                             model=st.session_state.selected_model
                         )
-                        if pitch_text.startswith("Could not generate pitch:") and st.session_state.get("using_shared_secret_key") and is_key_limit_or_auth_error(pitch_text):
-                            st.session_state["shared_key_exhausted"] = True
-                            st.session_state["using_shared_secret_key"] = False
-                            st.session_state.groq_api_key = ""
-                            st.session_state.groq_key_valid = False
+                        if pitch_text.startswith("Could not generate pitch:") and handle_shared_key_exhaustion(pitch_text):
                             st.warning("⚠️ Shared AI key limit reached or expired! Please paste your own free Groq API key from console.groq.com/keys in the sidebar.")
                         else:
-                            st.session_state["active_pitch"] = pitch_text
+                            st.session_state.active_pitches[target_job["id"]] = pitch_text
                             track_event("pitch_generated", channel)
                             st.toast("Pitch Generated!", icon="✍️")
 
-            if "active_pitch" in st.session_state and st.session_state["active_pitch"]:
+            current_pitch = st.session_state.active_pitches.get(target_job["id"], "")
+            if current_pitch:
                 st.markdown("<div style='height: 12px;'></div>", unsafe_allow_html=True)
                 st.markdown("#### 📝 Generated Outreach Message")
-                pitch_box = st.text_area("Copy or Edit Message:", value=st.session_state["active_pitch"], height=200)
+                pitch_box = st.text_area(
+                    "Copy or Edit Message:",
+                    value=current_pitch,
+                    height=200,
+                    key=f"outreach_box_{target_job['id']}"
+                )
                 
                 p_dl_col1, p_dl_col2 = st.columns([1, 3])
                 with p_dl_col1:
@@ -919,6 +1002,53 @@ def main():
                     st.markdown("#### ✅ Pre-Apply Resume Checklist")
                     for item in prep_result.get("pre_apply_checklist", []):
                         st.markdown(f"- {item}")
+
+                st.divider()
+                st.markdown("#### 🎯 Interactive Mock Interview Practice")
+                all_questions = [
+                    q.get("question", "")
+                    for q in (prep_result.get("technical_questions", []) + prep_result.get("behavioral_questions", []))
+                    if q.get("question")
+                ]
+                if all_questions:
+                    chosen_q = st.selectbox(
+                        "Pick a question to practice:",
+                        options=all_questions,
+                        key=f"mock_q_{prep_job_id}"
+                    )
+                    user_ans = st.text_area(
+                        "Write your answer (tip: use Situation → Task → Action → Result):",
+                        height=130,
+                        placeholder="Type your response here...",
+                        key=f"mock_ans_{prep_job_id}"
+                    )
+                    if st.button("📝 Evaluate My Answer", key=f"mock_eval_{prep_job_id}"):
+                        if not user_ans.strip():
+                            st.warning("Please write a short answer first.")
+                        else:
+                            with st.spinner("Evaluating your response..."):
+                                fb = evaluate_mock_answer(
+                                    api_key=st.session_state.groq_api_key,
+                                    question=chosen_q,
+                                    user_answer=user_ans,
+                                    job_details=prep_job,
+                                    model=st.session_state.selected_model
+                                )
+                                st.session_state.mock_feedback[f"{prep_job_id}::{chosen_q}"] = fb
+
+                    fb_data = st.session_state.mock_feedback.get(f"{prep_job_id}::{chosen_q}")
+                    if fb_data:
+                        st.success(f"**Mock Score: {fb_data.get('score', 0)} / 10**")
+                        fcol1, fcol2 = st.columns(2)
+                        with fcol1:
+                            st.markdown("**✅ Strengths**")
+                            for s in fb_data.get("strengths", []):
+                                st.markdown(f"- {s}")
+                        with fcol2:
+                            st.markdown("**🔧 How to Improve**")
+                            for imp in fb_data.get("improvements", []):
+                                st.markdown(f"- {imp}")
+                        st.info(f"**💡 Example Strong Answer:** {fb_data.get('sample_strong_answer', '')}")
 
 
 if __name__ == "__main__":
