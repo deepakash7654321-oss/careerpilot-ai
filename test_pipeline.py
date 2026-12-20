@@ -6,6 +6,7 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 from config import SAMPLE_PROFILES, GROQ_MODELS
 from services.resume_parser import clean_extracted_text, parse_resume_file
+from services.resume_builder import build_tailored_resume_pdf
 from services.job_fetcher import discover_jobs, get_curated_fallback_jobs
 from services.groq_agent import (
     validate_groq_key,
@@ -78,6 +79,11 @@ def test_heuristic_matchmaker():
     assert "tailored_summary" in tailored and tailored["tailored_summary"]
     assert len(tailored.get("tailored_bullets", [])) > 0
     print("✓ Resume tailoring fallback passed.")
+
+    pdf_bytes = build_tailored_resume_pdf(profile, job, tailored)
+    assert pdf_bytes.startswith(b"%PDF-"), "Generated output must be a valid PDF"
+    assert len(pdf_bytes) > 500
+    print(f"✓ Tailored PDF resume builder passed ({len(pdf_bytes)} bytes).")
 
     mock_fb = evaluate_mock_answer(
         "",

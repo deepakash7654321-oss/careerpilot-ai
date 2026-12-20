@@ -15,6 +15,7 @@ from config import (
     init_session_state
 )
 from services.resume_parser import parse_resume_file, extract_resume_local_fallback
+from services.resume_builder import build_tailored_resume_pdf
 from services.groq_agent import (
     validate_groq_key,
     extract_resume_intelligence,
@@ -736,8 +737,8 @@ def main():
                             if not st.session_state.candidate_profile:
                                 st.info("Upload a resume or load a sample profile first.")
                             else:
-                                if st.button("⚡ Generate Tailored Bullets", key=f"tailor_btn_{job_id}", use_container_width=True):
-                                    with st.spinner("Tailoring resume bullets to this JD..."):
+                                if st.button("⚡ Build Tailored Resume PDF", key=f"tailor_btn_{job_id}", use_container_width=True):
+                                    with st.spinner("Tailoring resume & generating ATS PDF..."):
                                         t_res = tailor_resume_for_job(
                                             api_key=st.session_state.groq_api_key,
                                             candidate_profile=st.session_state.candidate_profile,
@@ -745,21 +746,31 @@ def main():
                                             match_data=match_data,
                                             model=st.session_state.selected_model
                                         )
+                                        t_res["pdf_bytes"] = build_tailored_resume_pdf(
+                                            candidate_profile=st.session_state.candidate_profile,
+                                            job_details=job,
+                                            tailored_data=t_res
+                                        )
                                         st.session_state.tailored_resumes[job_id] = t_res
                                 tailored = st.session_state.tailored_resumes.get(job_id)
                                 if tailored:
+                                    if tailored.get("pdf_bytes"):
+                                        safe_company = "".join(c if c.isalnum() else "_" for c in job["company"].lower()).strip("_") or "role"
+                                        safe_name = "".join(c if c.isalnum() else "_" for c in (st.session_state.candidate_profile.get("full_name") or "resume").lower()).strip("_")
+                                        st.download_button(
+                                            "📥 Download Tailored Resume (PDF)",
+                                            data=tailored["pdf_bytes"],
+                                            file_name=f"{safe_name}_tailored_{safe_company}.pdf",
+                                            mime="application/pdf",
+                                            type="primary",
+                                            use_container_width=True,
+                                            key=f"dl_tailor_pdf_{job_id}"
+                                        )
                                     st.markdown("**Tailored Summary**")
                                     st.info(tailored.get("tailored_summary", ""))
                                     st.markdown("**ATS-Aligned Impact Bullets**")
                                     bullets_md = "\n".join(f"- {b}" for b in tailored.get("tailored_bullets", []))
                                     st.markdown(bullets_md)
-                                    st.download_button(
-                                        "📥 Download (.md)",
-                                        data=f"# Tailored Resume — {job['title']} @ {job['company']}\n\n## Summary\n{tailored.get('tailored_summary', '')}\n\n## Key Bullets\n{bullets_md}\n\n## Priority Keywords\n{', '.join(tailored.get('priority_keywords', []))}\n",
-                                        file_name=f"tailored_{job['company'].lower().replace(' ', '_')}.md",
-                                        mime="text/markdown",
-                                        key=f"dl_tailor_{job_id}"
-                                    )
                     with bcol4:
                         with st.popover("📄 Full Spec", use_container_width=True):
                             st.markdown(f"### {job['title']} at {job['company']}")
